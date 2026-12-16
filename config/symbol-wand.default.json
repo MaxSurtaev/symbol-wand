@@ -1,0 +1,117 @@
+{
+  "schemaVersion": 1,
+  "defaultProfile": "default",
+  "sets": {
+    "correctPrintable": {
+      "ascii-printable": {
+        "label": "Печатный ASCII",
+        "ranges": [[32, 126]]
+      },
+      "cyrillic-printable": {
+        "label": "Кириллица",
+        "ranges": [[1024, 1025], [1040, 1103], [1104, 1105]]
+      },
+      "ru-typography": {
+        "label": "Русская типографика",
+        "codepoints": [171, 187, 8211, 8212, 8230, 8470]
+      }
+    },
+    "incorrect": {
+      "arrow-right": {
+        "label": "Стрелка вправо",
+        "codepoints": [8594],
+        "replaceWith": "->"
+      },
+      "arrow-left": {
+        "label": "Стрелка влево",
+        "codepoints": [8592],
+        "replaceWith": "<-"
+      },
+      "quote-left": {
+        "label": "Открывающая кавычка-ёлочка",
+        "codepoints": [171],
+        "replaceWith": "\""
+      },
+      "quote-right": {
+        "label": "Закрывающая кавычка-ёлочка",
+        "codepoints": [187],
+        "replaceWith": "\""
+      },
+      "em-dash": {
+        "label": "Длинное тире",
+        "codepoints": [8212],
+        "replaceWith": "--"
+      },
+      "ellipsis": {
+        "label": "Многоточие",
+        "codepoints": [8230],
+        "replaceWith": "..."
+      },
+      "nbsp": {
+        "label": "Неразрывный пробел",
+        "codepoints": [160],
+        "replaceWith": " "
+      },
+      "cyrillic-a-as-latin": {
+        "label": "Кириллическая буква в латинском слове",
+        "codepoints": [1072],
+        "replaceWith": "a",
+        "when": {
+          "kind": "mixedScript",
+          "scripts": ["Latin", "Cyrillic"]
+        }
+      }
+    },
+    "nonPrintable": {
+      "tab": {
+        "label": "Табуляция",
+        "codepoints": [9]
+      },
+      "lf": {
+        "label": "Перевод строки",
+        "codepoints": [10]
+      },
+      "cr": {
+        "label": "Возврат каретки",
+        "codepoints": [13]
+      },
+      "zero-width-space": {
+        "label": "Пробел нулевой ширины",
+        "codepoints": [8203]
+      },
+      "zero-width-joiner": {
+        "label": "Соединитель нулевой ширины",
+        "codepoints": [8205]
+      },
+      "bidi-override": {
+        "label": "Переопределение направления текста",
+        "codepoints": [8238]
+      },
+      "soft-hyphen": {
+        "label": "Мягкий перенос",
+        "codepoints": [173]
+      },
+      "bom": {
+        "label": "Метка порядка байтов",
+        "codepoints": [65279],
+        "allowAtFileStart": true
+      }
+    }
+  },
+  "profiles": {
+    "default": {
+      "label": "По умолчанию",
+      "correctPrintable": ["ascii-printable", "cyrillic-printable", "ru-typography"],
+      "incorrect": ["arrow-right", "arrow-left", "nbsp", "cyrillic-a-as-latin"],
+      "nonPrintable": ["zero-width-space", "zero-width-joiner", "bidi-override", "soft-hyphen", "bom"],
+      "allowedNonPrintable": ["tab", "lf", "cr"]
+    },
+    "strict": {
+      "label": "Строгий ASCII",
+      "correctPrintable": ["ascii-printable"],
+      "incorrect": ["arrow-right", "arrow-left", "quote-left", "quote-right", "em-dash", "ellipsis", "nbsp"],
+      "nonPrintable": ["zero-width-space", "zero-width-joiner", "bidi-override", "bom"],
+      "allowedNonPrintable": ["tab", "lf", "cr"]
+    }
+  }
+}
