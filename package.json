@@ -1,0 +1,257 @@
+{
+  "name": "symbol-wand",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "0.1.0",
+  "publisher": "symbol-wand",
+  "engines": {
+    "vscode": "^1.74.0"
+  },
+  "categories": [
+    "Linters",
+    "Other"
+  ],
+  "icon": "images/symbol-wand-icon-512.png",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "browser": "./dist/web.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "%capabilities.untrustedWorkspaces.description%",
+      "restrictedConfigurations": [
+        "symbolWand.configFile",
+        "symbolWand.profile",
+        "symbolWand.records.enabled",
+        "symbolWand.records.disabled",
+        "symbolWand.severityOverrides",
+        "symbolWand.replace.defaultScope",
+        "symbolWand.replace.preview",
+        "symbolWand.replace.reportUntouched",
+        "symbolWand.files.maxSizeKb",
+        "symbolWand.files.exclude",
+        "symbolWand.files.scanVisibleOnly"
+      ]
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "symbolWand.toggleInspection",
+        "title": "%command.toggleInspection.title%",
+        "category": "Symbol Wand"
+      },
+      {
+        "command": "symbolWand.showFindings",
+        "title": "%command.showFindings.title%",
+        "category": "Symbol Wand"
+      },
+      {
+        "command": "symbolWand.previewReplace",
+        "title": "%command.previewReplace.title%",
+        "category": "Symbol Wand"
+      },
+      {
+        "command": "symbolWand.replace",
+        "title": "%command.replace.title%",
+        "category": "Symbol Wand"
+      },
+      {
+        "command": "symbolWand.allowInFile",
+        "title": "%command.allowInFile.title%",
+        "category": "Symbol Wand"
+      },
+      {
+        "command": "symbolWand.allowInWorkspace",
+        "title": "%command.allowInWorkspace.title%",
+        "category": "Symbol Wand"
+      },
+      {
+        "command": "symbolWand.openConfig",
+        "title": "%command.openConfig.title%",
+        "category": "Symbol Wand"
+      }
+    ],
+    "configuration": {
+      "title": "Symbol Wand",
+      "properties": {
+        "symbolWand.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "%config.enabled.markdownDescription%"
+        },
+        "symbolWand.configFile": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "%config.configFile.markdownDescription%"
+        },
+        "symbolWand.profile": {
+          "type": "string",
+          "default": "default",
+          "markdownDescription": "%config.profile.markdownDescription%"
+        },
+        "symbolWand.records.enabled": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "%config.records.enabled.markdownDescription%"
+        },
+        "symbolWand.records.disabled": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "%config.records.disabled.markdownDescription%"
+        },
+        "symbolWand.severityOverrides": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string",
+            "enum": [
+              "info",
+              "warning",
+              "error"
+            ]
+          },
+          "markdownDescription": "%config.severityOverrides.markdownDescription%"
+        },
+        "symbolWand.display.mode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "underline",
+            "label",
+            "both"
+          ],
+          "enumDescriptions": [
+            "%config.display.mode.off%",
+            "%config.display.mode.underline%",
+            "%config.display.mode.label%",
+            "%config.display.mode.both%"
+          ],
+          "default": "both",
+          "markdownDescription": "%config.display.mode.markdownDescription%"
+        },
+        "symbolWand.display.ghostLabels": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "%config.display.ghostLabels.markdownDescription%"
+        },
+        "symbolWand.display.background": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "%config.display.background.markdownDescription%"
+        },
+        "symbolWand.display.minimap": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "%config.display.minimap.markdownDescription%"
+        },
+        "symbolWand.display.maxDecorations": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 1,
+          "markdownDescription": "%config.display.maxDecorations.markdownDescription%"
+        },
+        "symbolWand.diagnostics.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "%config.diagnostics.enabled.markdownDescription%"
+        },
+        "symbolWand.diagnostics.minSeverity": {
+          "type": "string",
+          "enum": [
+            "info",
+            "warning",
+            "error"
+          ],
+          "default": "info",
+          "markdownDescription": "%config.diagnostics.minSeverity.markdownDescription%"
+        },
+        "symbolWand.diagnostics.delayMs": {
+          "type": "number",
+          "default": 300,
+          "minimum": 0,
+          "markdownDescription": "%config.diagnostics.delayMs.markdownDescription%"
+        },
+        "symbolWand.replace.defaultScope": {
+          "type": "string",
+          "enum": [
+            "selection",
+            "document"
+          ],
+          "default": "selection",
+          "markdownDescription": "%config.replace.defaultScope.markdownDescription%"
+        },
+        "symbolWand.replace.preview": {
+          "type": "string",
+          "enum": [
+            "always",
+            "document",
+            "never"
+          ],
+          "default": "document",
+          "markdownDescription": "%config.replace.preview.markdownDescription%"
+        },
+        "symbolWand.replace.reportUntouched": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "%config.replace.reportUntouched.markdownDescription%"
+        },
+        "symbolWand.files.maxSizeKb": {
+          "type": "number",
+          "default": 2048,
+          "minimum": 1,
+          "markdownDescription": "%config.files.maxSizeKb.markdownDescription%"
+        },
+        "symbolWand.files.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "**/*.min.js",
+            "**/*.map",
+            "**/package-lock.json",
+            "**/yarn.lock"
+          ],
+          "markdownDescription": "%config.files.exclude.markdownDescription%"
+        },
+        "symbolWand.files.scanVisibleOnly": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "%config.files.scanVisibleOnly.markdownDescription%"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "bundle": "node esbuild.mjs",
+    "compile": "npm run typecheck && npm run bundle",
+    "vscode:prepublish": "node esbuild.mjs --production",
+    "test:unit": "node scripts/build-tests.mjs && node --test .test-build/*.test.mjs",
+    "package": "vsce package --no-dependencies",
+    "test": "npm run test:unit",
+    "test:integration": "node scripts/build-integration.mjs && vscode-test"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.74.0",
+    "@vscode/test-cli": "^0.0.16",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.0",
+    "typescript": "^5.9.3"
+  }
+}

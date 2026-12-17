@@ -1,1 +1,5 @@
 .gigatool/gigatool.json
+node_modules/
+dist/
+.test-build/
+*.vsix

@@ -1,0 +1,43 @@
+import * as assert from 'node:assert';
+import * as vscode from 'vscode';
+
+suite('Symbol Wand extension', () => {
+  test('extension activates and registers declared commands', async () => {
+    const extension = vscode.extensions.getExtension('symbol-wand.symbol-wand');
+    assert.ok(extension, 'extension is installed in the development host');
+    await extension.activate();
+    const commands = await vscode.commands.getCommands(true);
+    for (const id of [
+      'symbolWand.toggleInspection',
+      'symbolWand.showFindings',
+      'symbolWand.previewReplace',
+      'symbolWand.replace',
+      'symbolWand.allowInFile',
+      'symbolWand.allowInWorkspace',
+      'symbolWand.openConfig',
+    ]) {
+      assert.ok(commands.includes(id), `command ${id} is registered`);
+    }
+  });
+
+  test('inspection does not modify the document', async () => {
+    const document = await vscode.workspace.openTextDocument({
+      content: 'plain text',
+      language: 'plaintext',
+    });
+    const before = document.getText();
+    const editor = await vscode.window.showTextDocument(document);
+    await vscode.commands.executeCommand('symbolWand.toggleInspection');
+    await vscode.commands.executeCommand('symbolWand.toggleInspection');
+    assert.strictEqual(editor.document.getText(), before);
+    assert.strictEqual(document.version, 1);
+  });
+
+  test('configuration contributes the documented settings', () => {
+    const configuration = vscode.workspace.getConfiguration('symbolWand');
+    assert.strictEqual(configuration.get('enabled'), true);
+    assert.strictEqual(configuration.get('profile'), 'default');
+    assert.strictEqual(configuration.get('replace.reportUntouched'), true);
+    assert.strictEqual(configuration.get('display.mode'), 'both');
+  });
+});
