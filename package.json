@@ -2,8 +2,17 @@
   "name": "symbol-wand",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "symbol-wand",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MaxSurtaev/symbol-wand.git"
+  },
+  "bugs": {
+    "url": "https://github.com/MaxSurtaev/symbol-wand/issues"
+  },
+  "homepage": "https://github.com/MaxSurtaev/symbol-wand#readme",
   "engines": {
     "vscode": "^1.74.0"
   },
@@ -25,17 +34,8 @@
       "supported": "limited",
       "description": "%capabilities.untrustedWorkspaces.description%",
       "restrictedConfigurations": [
-        "symbolWand.configFile",
-        "symbolWand.profile",
-        "symbolWand.records.enabled",
-        "symbolWand.records.disabled",
-        "symbolWand.severityOverrides",
-        "symbolWand.replace.defaultScope",
-        "symbolWand.replace.preview",
-        "symbolWand.replace.reportUntouched",
-        "symbolWand.files.maxSizeKb",
-        "symbolWand.files.exclude",
-        "symbolWand.files.scanVisibleOnly"
+        "symbol-wand.allowed",
+        "symbol-wand.replace"
       ]
     }
   },
@@ -80,156 +80,114 @@
     "configuration": {
       "title": "Symbol Wand",
       "properties": {
-        "symbolWand.enabled": {
-          "type": "boolean",
-          "default": true,
-          "markdownDescription": "%config.enabled.markdownDescription%"
-        },
-        "symbolWand.configFile": {
-          "type": "string",
-          "default": "",
-          "markdownDescription": "%config.configFile.markdownDescription%"
-        },
-        "symbolWand.profile": {
-          "type": "string",
-          "default": "default",
-          "markdownDescription": "%config.profile.markdownDescription%"
-        },
-        "symbolWand.records.enabled": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": [],
-          "markdownDescription": "%config.records.enabled.markdownDescription%"
-        },
-        "symbolWand.records.disabled": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": [],
-          "markdownDescription": "%config.records.disabled.markdownDescription%"
-        },
-        "symbolWand.severityOverrides": {
-          "type": "object",
-          "default": {},
-          "additionalProperties": {
-            "type": "string",
-            "enum": [
-              "info",
-              "warning",
-              "error"
-            ]
-          },
-          "markdownDescription": "%config.severityOverrides.markdownDescription%"
-        },
-        "symbolWand.display.mode": {
-          "type": "string",
-          "enum": [
-            "off",
-            "underline",
-            "label",
-            "both"
-          ],
-          "enumDescriptions": [
-            "%config.display.mode.off%",
-            "%config.display.mode.underline%",
-            "%config.display.mode.label%",
-            "%config.display.mode.both%"
-          ],
-          "default": "both",
-          "markdownDescription": "%config.display.mode.markdownDescription%"
-        },
-        "symbolWand.display.ghostLabels": {
-          "type": "boolean",
-          "default": true,
-          "markdownDescription": "%config.display.ghostLabels.markdownDescription%"
-        },
-        "symbolWand.display.background": {
-          "type": "boolean",
-          "default": false,
-          "markdownDescription": "%config.display.background.markdownDescription%"
-        },
-        "symbolWand.display.minimap": {
-          "type": "boolean",
-          "default": false,
-          "markdownDescription": "%config.display.minimap.markdownDescription%"
-        },
-        "symbolWand.display.maxDecorations": {
-          "type": "number",
-          "default": 2000,
-          "minimum": 1,
-          "markdownDescription": "%config.display.maxDecorations.markdownDescription%"
-        },
-        "symbolWand.diagnostics.enabled": {
-          "type": "boolean",
-          "default": true,
-          "markdownDescription": "%config.diagnostics.enabled.markdownDescription%"
-        },
-        "symbolWand.diagnostics.minSeverity": {
-          "type": "string",
-          "enum": [
-            "info",
-            "warning",
-            "error"
-          ],
-          "default": "info",
-          "markdownDescription": "%config.diagnostics.minSeverity.markdownDescription%"
-        },
-        "symbolWand.diagnostics.delayMs": {
-          "type": "number",
-          "default": 300,
-          "minimum": 0,
-          "markdownDescription": "%config.diagnostics.delayMs.markdownDescription%"
-        },
-        "symbolWand.replace.defaultScope": {
-          "type": "string",
-          "enum": [
-            "selection",
-            "document"
-          ],
-          "default": "selection",
-          "markdownDescription": "%config.replace.defaultScope.markdownDescription%"
-        },
-        "symbolWand.replace.preview": {
-          "type": "string",
-          "enum": [
-            "always",
-            "document",
-            "never"
-          ],
-          "default": "document",
-          "markdownDescription": "%config.replace.preview.markdownDescription%"
-        },
-        "symbolWand.replace.reportUntouched": {
-          "type": "boolean",
-          "default": true,
-          "markdownDescription": "%config.replace.reportUntouched.markdownDescription%"
-        },
-        "symbolWand.files.maxSizeKb": {
-          "type": "number",
-          "default": 2048,
-          "minimum": 1,
-          "markdownDescription": "%config.files.maxSizeKb.markdownDescription%"
-        },
-        "symbolWand.files.exclude": {
+        "symbol-wand.allowed": {
           "type": "array",
           "items": {
             "type": "string"
           },
           "default": [
-            "**/*.min.js",
-            "**/*.map",
-            "**/package-lock.json",
-            "**/yarn.lock"
+            "0009,000A,000D",
+            "0020-007E",
+            "0400-0401",
+            "0410-0451",
+            "2500-257F"
           ],
-          "markdownDescription": "%config.files.exclude.markdownDescription%"
+          "markdownDescription": "%config.allowed.markdownDescription%"
         },
-        "symbolWand.files.scanVisibleOnly": {
-          "type": "boolean",
-          "default": true,
-          "markdownDescription": "%config.files.scanVisibleOnly.markdownDescription%"
+        "symbol-wand.replace": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "label",
+              "codepoints",
+              "replaceWith"
+            ],
+            "properties": {
+              "label": {
+                "type": "string",
+                "description": "%config.replace.label%"
+              },
+              "codepoints": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^(?:[uU]\\+|[xX]|0[xX])?[0-9a-fA-F]{1,6}$"
+                },
+                "description": "%config.replace.codepoints%"
+              },
+              "replaceWith": {
+                "type": "string",
+                "description": "%config.replace.replaceWith%"
+              }
+            }
+          },
+          "default": [
+            {
+              "label": "Стрелка вправо",
+              "codepoints": [
+                "U+2192"
+              ],
+              "replaceWith": "->"
+            },
+            {
+              "label": "Стрелка влево",
+              "codepoints": [
+                "U+2190"
+              ],
+              "replaceWith": "<-"
+            },
+            {
+              "label": "Открывающая кавычка-ёлочка",
+              "codepoints": [
+                "U+00AB"
+              ],
+              "replaceWith": "\""
+            },
+            {
+              "label": "Закрывающая кавычка-ёлочка",
+              "codepoints": [
+                "U+00BB"
+              ],
+              "replaceWith": "\""
+            },
+            {
+              "label": "Длинное тире",
+              "codepoints": [
+                "U+2014"
+              ],
+              "replaceWith": "--"
+            },
+            {
+              "label": "Короткое тире",
+              "codepoints": [
+                "U+2013"
+              ],
+              "replaceWith": "-"
+            },
+            {
+              "label": "Многоточие",
+              "codepoints": [
+                "U+2026"
+              ],
+              "replaceWith": "..."
+            },
+            {
+              "label": "Многоточие",
+              "codepoints": [
+                "U+22EF"
+              ],
+              "replaceWith": "..."
+            },
+            {
+              "label": "Неразрывный пробел",
+              "codepoints": [
+                "U+00A0"
+              ],
+              "replaceWith": " "
+            }
+          ],
+          "markdownDescription": "%config.replace.markdownDescription%"
         }
       }
     }

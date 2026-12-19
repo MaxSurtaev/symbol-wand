@@ -1,95 +1,42 @@
-export type Severity = 'info' | 'warning' | 'error';
+export interface CodepointRange {
+  from: number;
+  to: number;
+}
 
-export type SetName = 'correctPrintable' | 'incorrect' | 'nonPrintable';
-
-export const SET_NAMES: readonly SetName[] = ['correctPrintable', 'incorrect', 'nonPrintable'];
-
-export type When = { kind: 'always' } | { kind: 'mixedScript'; scripts: string[] };
-
-export type RecordSourceKind = 'codepoints' | 'ranges' | 'sequence';
-
-export interface RecordDef {
-  id: string;
-  set: SetName;
+export interface ReplaceRule {
   label: string;
-  kind: RecordSourceKind;
   codepoints: number[];
-  ranges: Array<[number, number]>;
-  sequence: number[];
-  severity: Severity;
-  enabled: boolean;
-  allowAtFileStart: boolean;
-  replaceWith?: string;
-  when: When;
-  ignored: boolean;
+  replaceWith: string;
 }
 
-export interface ProfileDef {
-  id: string;
-  label: string;
-  correctPrintable: string[];
-  incorrect: string[];
-  nonPrintable: string[];
-  allowedNonPrintable: string[];
-  severityOverrides: Record<string, Severity>;
+export interface SimpleConfig {
+  allowed: CodepointRange[];
+  replace: ReplaceRule[];
 }
 
-export interface Config {
-  schemaVersion: number;
-  defaultProfile: string;
-  sets: Record<SetName, RecordDef[]>;
-  records: Map<string, RecordDef>;
-  profiles: Map<string, ProfileDef>;
-  warnings: ConfigWarning[];
-}
+export type ConfigErrorCode =
+  | 'notArray'
+  | 'invalidAllowedEntry'
+  | 'invalidAllowedToken'
+  | 'invalidReplaceEntry'
+  | 'missingLabel'
+  | 'invalidCodepoints'
+  | 'invalidCodepoint'
+  | 'emptyReplaceWith';
 
-export type ConfigError = {
-  code: string;
-  id?: string;
-  profile?: string;
-  setName?: string;
+export interface ConfigError {
+  code: ConfigErrorCode;
   detail?: string;
-};
-
-export type ConfigWarning =
-  | { code: 'recordNotInProfile'; id: string }
-  | { code: 'replaceWithIncorrect'; id: string; profile: string }
-  | { code: 'unknownWhenKind'; id: string }
-  | { code: 'emptyMixedScript'; id: string };
+}
 
 export interface Finding {
   start: number;
   end: number;
-  set: SetName | 'out-of-profile';
-  recordId: string | null;
+  kind: 'replace' | 'not-allowed';
   rule: string;
   label: string | null;
-  severity: Severity;
-  codepoint: number | null;
+  codepoint: number;
   utf16Length: number;
   replaceWith: string | null;
-  allowAtFileStart: boolean;
-}
-
-export interface SettingsOverrides {
-  profile?: string;
-  recordsEnabled?: string[];
-  recordsDisabled?: string[];
-  severityOverrides?: Record<string, Severity>;
-}
-
-export interface SettingsError {
-  code: 'unknownProfile' | 'unknownRecord' | 'invalidSeverity';
-  value: string;
-}
-
-export interface ResolvedState {
-  profileId: string;
-  profileLabel: string;
-  activeCorrect: RecordDef[];
-  activeIncorrect: RecordDef[];
-  activeNonPrintable: RecordDef[];
-  allowedNonPrintableIds: Set<string>;
-  severityOverrides: Record<string, Severity>;
-  replaceCandidates: RecordDef[];
+  invisible: boolean;
 }

@@ -1,56 +1,37 @@
 import * as vscode from 'vscode';
-import { parseConfig, isSeverity } from './core/config';
+import { buildConfig, parseAllowed } from './core/config';
 import {
   classify,
-  resolveState,
+  compileConfig,
+  CompiledConfig,
+  formatAllowedToken,
   formatCodepoint,
-  ResolveResult,
 } from './core/classify';
 import { computeReplacePlan, offsetToPosition, ReplacePlan } from './core/replace';
 import { matchesAnyGlob } from './core/glob';
-import {
-  Config,
-  ConfigError,
-  ConfigWarning,
-  Finding,
-  ResolvedState,
-  Severity,
-  SettingsError,
-  SettingsOverrides,
-} from './core/types';
+import { ConfigError, Finding, SimpleConfig } from './core/types';
 
+const SETTINGS_SECTION = 'symbol-wand';
+const MAX_SIZE_KB = 2048;
+const MAX_DECORATIONS = 2000;
+const DIAGNOSTICS_DELAY_MS = 300;
 const PARTIAL_THRESHOLD = 200_000;
-const SEVERITY_RANK: Record<Severity, number> = { info: 0, warning: 1, error: 2 };
+const EXCLUDE_GLOBS = ['**/*.min.js', '**/*.map', '**/package-lock.json', '**/yarn.lock'];
 
-interface FolderState {
-  key: string;
-  folder: vscode.WorkspaceFolder | undefined;
-  config: Config | null;
-  warnings: ConfigWarning[];
-  error: string | null;
-  errorShown: string | null;
-  configUri: vscode.Uri | null;
-  isCustom: boolean;
-  watcher: vscode.Disposable | null;
+interface ResolvedDocConfig {
+  compiled: CompiledConfig;
+  signature: string;
 }
 
 interface DocCache {
   version: number;
-  stateKey: string;
+  signature: string;
   findings: Finding[];
   partial: boolean;
 }
 
-interface Analysis {
-  config: Config;
-  resolved: ResolveResult;
-  fileDisabled: string[];
-  cache: DocCache;
-}
-
 interface FindingArg {
   uri?: string;
-  recordId?: string;
   start?: number;
   end?: number;
 }
@@ -61,7 +42,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const controller = new Controller(context);
   context.subscriptions.push(controller);
   setTimeout(() => {
-    void controller.initialize();
+    controller.initialize();
   }, 0);
 }
 
@@ -71,7 +52,6 @@ export function deactivate(): Promise<void> {
 
 class Controller implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
-  private readonly folders = new Map<string, FolderState>();
   private readonly cache = new Map<string, DocCache>();
   private readonly renderTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly fullTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -79,16 +59,12 @@ class Controller implements vscode.Disposable {
   private readonly output: vscode.OutputChannel;
   private readonly statusBar: vscode.StatusBarItem;
   private readonly previewContents = new Map<string, string>();
-  private readonly shownSettingsErrors = new Set<string>();
+  private readonly shownErrors = new Set<string>();
   private readonly decorationTypes: {
-    underlineInfo: vscode.TextEditorDecorationType;
     underlineWarning: vscode.TextEditorDecorationType;
-    underlineError: vscode.TextEditorDecorationType;
     label: vscode.TextEditorDecorationType;
-    background: vscode.TextEditorDecorationType;
     overview: vscode.TextEditorDecorationType;
   };
-  private configGeneration = 0;
   private initialized = false;
 
   constructor(private readonly context: vscode.ExtensionContext) {
@@ -98,13 +74,6 @@ class Controller implements vscode.Disposable {
     this.statusBar.command = 'symbolWand.showFindings';
 
     this.decorationTypes = {
-      underlineInfo: vscode.window.createTextEditorDecorationType({
-        border: '1px dotted',
-        borderColor: new vscode.ThemeColor('editorInfo.foreground'),
-        borderRadius: '2px',
-        overviewRulerColor: new vscode.ThemeColor('editorInfo.foreground'),
-        overviewRulerLane: vscode.OverviewRulerLane.Right,
-      }),
       underlineWarning: vscode.window.createTextEditorDecorationType({
         border: '1px dotted',
         borderColor: new vscode.ThemeColor('editorWarning.foreground'),
@@ -112,17 +81,7 @@ class Controller implements vscode.Disposable {
         overviewRulerColor: new vscode.ThemeColor('editorWarning.foreground'),
         overviewRulerLane: vscode.OverviewRulerLane.Right,
       }),
-      underlineError: vscode.window.createTextEditorDecorationType({
-        border: '1px solid',
-        borderColor: new vscode.ThemeColor('editorError.foreground'),
-        borderRadius: '2px',
-        overviewRulerColor: new vscode.ThemeColor('editorError.foreground'),
-        overviewRulerLane: vscode.OverviewRulerLane.Right,
-      }),
       label: vscode.window.createTextEditorDecorationType({}),
-      background: vscode.window.createTextEditorDecorationType({
-        backgroundColor: new vscode.ThemeColor('editor.wordHighlightStrongBackground'),
-      }),
       overview: vscode.window.createTextEditorDecorationType({
         overviewRulerColor: new vscode.ThemeColor('editorWarning.foreground'),
         overviewRulerLane: vscode.OverviewRulerLane.Right,
@@ -141,10 +100,9 @@ class Controller implements vscode.Disposable {
     );
   }
 
-  async initialize(): Promise<void> {
+  initialize(): void {
     if (this.initialized) return;
     this.initialized = true;
-    await this.reloadConfigs(true);
     this.renderVisibleEditors();
   }
 
@@ -153,10 +111,6 @@ class Controller implements vscode.Disposable {
     for (const timer of this.fullTimers.values()) clearTimeout(timer);
     this.renderTimers.clear();
     this.fullTimers.clear();
-    for (const state of this.folders.values()) {
-      state.watcher?.dispose();
-    }
-    this.folders.clear();
     for (const disposable of this.disposables) {
       disposable.dispose();
     }
@@ -195,7 +149,7 @@ class Controller implements vscode.Disposable {
       }),
       vscode.workspace.onDidChangeTextDocument((event) => {
         if (event.document.uri.scheme === 'output') return;
-        this.invalidateForDocument(event.document);
+        this.cache.delete(event.document.uri.toString());
         this.scheduleRender(event.document);
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
@@ -203,8 +157,9 @@ class Controller implements vscode.Disposable {
         this.diagnostics.delete(document.uri);
       }),
       vscode.workspace.onDidChangeConfiguration((event) => {
-        if (event.affectsConfiguration('symbolWand')) {
-          void this.reloadConfigs(true);
+        if (event.affectsConfiguration(SETTINGS_SECTION)) {
+          this.cache.clear();
+          this.renderVisibleEditors();
         }
       }),
       vscode.window.onDidChangeTextEditorSelection((event) => {
@@ -226,394 +181,111 @@ class Controller implements vscode.Disposable {
     register('symbolWand.replace', () => this.runReplace(false));
     register('symbolWand.allowInFile', (arg) => this.allowInFile(arg as FindingArg | undefined));
     register('symbolWand.allowInWorkspace', (arg) => this.allowInWorkspace(arg as FindingArg | undefined));
-    register('symbolWand.openConfig', (arg) => this.openConfig(arg as FindingArg | undefined));
+    register('symbolWand.openConfig', () => this.openSettings());
     register('symbolWand.replaceFinding', (arg) => this.replaceSingle(arg as FindingArg | undefined));
     register('symbolWand.openDocs', () => this.openDocs());
   }
 
   // ---------------------------------------------------------------- configuration
 
-  private folderKey(uri: vscode.Uri | undefined): string {
-    if (!uri) return '';
-    const folder = vscode.workspace.getWorkspaceFolder(uri);
-    return folder ? folder.uri.toString() : '';
-  }
-
-  private folderFor(uri: vscode.Uri | undefined): FolderState | undefined {
-    const key = this.folderKey(uri);
-    return this.folders.get(key);
-  }
-
   private getConfiguration(uri: vscode.Uri | undefined): vscode.WorkspaceConfiguration {
-    return vscode.workspace.getConfiguration('symbolWand', uri);
+    return vscode.workspace.getConfiguration(SETTINGS_SECTION, uri);
   }
 
-  private resolveConfigUri(
-    folder: vscode.WorkspaceFolder | undefined,
-    configFile: string,
-  ): vscode.Uri {
-    if (configFile.length === 0) {
-      return vscode.Uri.joinPath(this.context.extensionUri, 'config', 'symbol-wand.default.json');
-    }
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(configFile)) {
-      return vscode.Uri.parse(configFile);
-    }
-    if (configFile.startsWith('/') || /^[A-Za-z]:[\\/]/.test(configFile)) {
-      return vscode.Uri.file(configFile);
-    }
-    if (folder) {
-      return vscode.Uri.joinPath(folder.uri, ...configFile.split(/[\\/]/).filter(Boolean));
-    }
-    return vscode.Uri.file(configFile);
+  private fileAllowedKey(uri: vscode.Uri): string {
+    return `symbolWand.allowed.${uri.toString()}`;
   }
 
-  private async reloadConfigs(showErrors: boolean): Promise<void> {
-    this.configGeneration++;
-    this.cache.clear();
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    const targets: Array<vscode.WorkspaceFolder | undefined> =
-      folders.length > 0 ? [...folders] : [undefined];
-
-    const defaultUri = vscode.Uri.joinPath(
-      this.context.extensionUri,
-      'config',
-      'symbol-wand.default.json',
-    );
-    let defaultRaw: unknown = null;
-    let defaultError: string | null = null;
-    try {
-      defaultRaw = await this.readJson(defaultUri);
-    } catch (error) {
-      defaultError = error instanceof Error ? error.message : String(error);
-    }
-
-    for (const folder of targets) {
-      const key = folder ? folder.uri.toString() : '';
-      const resource = folder?.uri;
-      const cfg = this.getConfiguration(resource);
-      const configFile = cfg.get<string>('configFile', '');
-      const isCustom = configFile.length > 0;
-      const configUri = this.resolveConfigUri(folder, configFile);
-
-      let state = this.folders.get(key);
-      if (!state) {
-        state = {
-          key,
-          folder,
-          config: null,
-          warnings: [],
-          error: null,
-          errorShown: null,
-          configUri,
-          isCustom,
-          watcher: null,
-        };
-        this.folders.set(key, state);
-      }
-      state.folder = folder;
-      state.configUri = configUri;
-      state.isCustom = isCustom;
-
-      state.watcher?.dispose();
-      state.watcher = null;
-      if (isCustom) {
-        const pattern = this.createWatcherPattern(configUri, folder);
-        if (pattern) {
-          const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-          const reload = (): void => {
-            void this.reloadConfigs(true);
-          };
-          watcher.onDidChange(reload, null, this.disposables);
-          watcher.onDidCreate(reload, null, this.disposables);
-          watcher.onDidDelete(reload, null, this.disposables);
-          state.watcher = watcher;
-        }
-      }
-
-      let raw: unknown = null;
-      let loadError: string | null = null;
-      if (isCustom) {
-        try {
-          raw = await this.readJson(configUri);
-        } catch (error) {
-          loadError = error instanceof Error ? error.message : String(error);
-        }
-      } else if (defaultError !== null) {
-        loadError = defaultError;
-      } else {
-        raw = defaultRaw;
-      }
-
-      if (loadError !== null) {
-        const message = vscode.l10n.t('Failed to read configuration: {0}', loadError);
-        state.error = message;
-        if (!state.config) {
-          state.config = null;
-        }
-        if (showErrors && state.errorShown !== message) {
-          state.errorShown = message;
-          void vscode.window.showErrorMessage(
-            vscode.l10n.t('Symbol Wand: {0}', message),
-          );
-        }
-        continue;
-      }
-
-      const parsed = parseConfig(raw);
-      if (!parsed.ok) {
-        const details = parsed.errors.map((err) => this.formatConfigError(err)).join('; ');
-        const message = vscode.l10n.t('Configuration rejected: {0}', details);
-        state.error = message;
-        if (!state.config) {
-          state.config = null;
-        }
-        if (showErrors && state.errorShown !== message) {
-          state.errorShown = message;
-          void vscode.window.showErrorMessage(vscode.l10n.t('Symbol Wand: {0}', message));
-        }
-        continue;
-      }
-
-      state.config = parsed.config;
-      state.warnings = parsed.warnings;
-      state.error = null;
-      state.errorShown = null;
-      for (const warning of parsed.warnings) {
-        this.output.appendLine(
-          vscode.l10n.t('Configuration warning: {0}', this.formatConfigWarning(warning)),
-        );
-      }
-    }
-
-    for (const [key] of this.folders) {
-      if (!targets.some((folder) => (folder ? folder.uri.toString() : '') === key)) {
-        this.folders.get(key)?.watcher?.dispose();
-        this.folders.delete(key);
-      }
-    }
-
-    this.renderVisibleEditors();
+  private getFileAllowed(uri: vscode.Uri): string[] {
+    return this.context.workspaceState.get<string[]>(this.fileAllowedKey(uri), []);
   }
 
-  private createWatcherPattern(
-    configUri: vscode.Uri,
-    folder: vscode.WorkspaceFolder | undefined,
-  ): vscode.GlobPattern | null {
-    if (folder && configUri.scheme === folder.uri.scheme) {
-      const prefix = folder.uri.path.endsWith('/') ? folder.uri.path : `${folder.uri.path}/`;
-      if (configUri.path.startsWith(prefix)) {
-        const relative = configUri.path.slice(prefix.length);
-        return new vscode.RelativePattern(folder.uri, relative);
-      }
-    }
-    const path = configUri.path;
-    const index = path.lastIndexOf('/');
-    const directory = index > 0 ? path.slice(0, index) : '/';
-    const base = index >= 0 ? path.slice(index + 1) : path;
-    const dirUri = configUri.with({ path: directory, query: '', fragment: '' });
-    return new vscode.RelativePattern(dirUri, base);
+  private getResolvedConfig(uri: vscode.Uri): ResolvedDocConfig {
+    const cfg = this.getConfiguration(uri);
+    const allowedRaw = cfg.get<unknown>('allowed') ?? [];
+    const replaceRaw = cfg.get<unknown>('replace') ?? [];
+    const base = buildConfig(allowedRaw, replaceRaw);
+    const fileSpecs = this.getFileAllowed(uri);
+    const fileParsed = parseAllowed(fileSpecs);
+    this.reportConfigErrors(uri, [...base.errors, ...fileParsed.errors]);
+    const combined: SimpleConfig = {
+      allowed: [...base.config.allowed, ...fileParsed.ranges],
+      replace: base.config.replace,
+    };
+    return {
+      compiled: compileConfig(combined),
+      signature: JSON.stringify([allowedRaw, replaceRaw, fileSpecs]),
+    };
   }
 
-  private async readJson(uri: vscode.Uri): Promise<unknown> {
-    const bytes = await vscode.workspace.fs.readFile(uri);
-    const text = new TextDecoder('utf-8').decode(bytes);
-    try {
-      return JSON.parse(text) as unknown;
-    } catch (error) {
-      throw new Error(error instanceof Error ? error.message : String(error));
+  private reportConfigErrors(uri: vscode.Uri, errors: ConfigError[]): void {
+    for (const error of errors) {
+      const message = this.formatConfigError(error);
+      const key = `${uri.toString()}|${message}`;
+      if (this.shownErrors.has(key)) continue;
+      this.shownErrors.add(key);
+      this.output.appendLine(message);
+      void vscode.window.showWarningMessage(vscode.l10n.t('Symbol Wand: {0}', message));
     }
   }
 
   private formatConfigError(error: ConfigError): string {
-    const id = error.id ?? '';
-    const profile = error.profile ?? '';
+    const detail = error.detail ?? '';
     switch (error.code) {
-      case 'invalidRoot':
-        return vscode.l10n.t('root is not an object');
-      case 'unsupportedSchemaVersion':
-        return vscode.l10n.t('unsupported schemaVersion: {0}', error.detail ?? '');
-      case 'invalidSets':
-        return vscode.l10n.t('sets must contain three sections');
-      case 'duplicateId':
-        return vscode.l10n.t('duplicate identifier: {0}', id);
-      case 'unknownDefaultProfile':
-        return vscode.l10n.t('unknown defaultProfile: {0}', profile);
-      case 'missingDefaultProfile':
-        return vscode.l10n.t('defaultProfile is missing');
-      case 'invalidProfile':
-        return vscode.l10n.t('invalid profile: {0}', profile);
-      case 'invalidRecord':
-        return vscode.l10n.t('invalid record: {0}', id);
-      case 'missingField':
-        return vscode.l10n.t('record {0}: missing field {1}', id || profile, error.detail ?? '');
-      case 'invalidField':
-        return vscode.l10n.t('invalid field {1} in {0}', id || profile, error.detail ?? '');
-      case 'missingSource':
-        return vscode.l10n.t('record {0}: codepoints, ranges or sequence required', id);
-      case 'multipleSources':
-        return vscode.l10n.t('record {0}: only one of codepoints, ranges, sequence is allowed', id);
+      case 'notArray':
+        return vscode.l10n.t('Setting {0} must be an array.', detail);
+      case 'invalidAllowedEntry':
+        return vscode.l10n.t('Invalid allowed entry: {0}', detail);
+      case 'invalidAllowedToken':
+        return vscode.l10n.t('Invalid allowed range: {0}', detail);
+      case 'invalidReplaceEntry':
+        return vscode.l10n.t('Invalid replacement rule: {0}', detail);
+      case 'missingLabel':
+        return vscode.l10n.t('Replacement rule has no label: {0}', detail);
+      case 'invalidCodepoints':
+        return vscode.l10n.t('Replacement rule {0}: codepoints must be a non-empty array', detail);
       case 'invalidCodepoint':
-        return vscode.l10n.t('record {0}: invalid Unicode scalar value', id);
-      case 'invalidRange':
-        return vscode.l10n.t('record {0}: invalid range', id);
-      case 'emptySequence':
-        return vscode.l10n.t('record {0}: empty sequence', id);
-      case 'sequenceOutsideIncorrect':
-        return vscode.l10n.t('record {0}: sequence is allowed only in incorrect', id);
+        return vscode.l10n.t('Replacement rule {0}: codepoint must be hex like U+XXXX or xXXXX', detail);
       case 'emptyReplaceWith':
-        return vscode.l10n.t('record {0}: replaceWith must not be empty', id);
-      case 'missingReplaceWith':
-        return vscode.l10n.t('record {0}: replaceWith is required', id);
-      case 'unknownProfileReference':
-        return vscode.l10n.t('profile {0}: unknown record {1}', profile, id);
-      case 'allowedNonPrintableOutside':
-        return vscode.l10n.t('profile {0}: allowedNonPrintable record {1} is not nonPrintable', profile, id);
-      case 'unknownSeverityOverride':
-        return vscode.l10n.t('profile {0}: unknown severityOverrides record {1}', profile, id);
-      default:
-        return error.code;
+        return vscode.l10n.t('Replacement rule {0}: replaceWith must not be empty', detail);
     }
   }
 
-  private formatConfigWarning(warning: ConfigWarning): string {
-    switch (warning.code) {
-      case 'recordNotInProfile':
-        return vscode.l10n.t('record {0} is not included in any profile', warning.id);
-      case 'replaceWithIncorrect':
-        return vscode.l10n.t('profile {0}: replaceWith of {1} contains an incorrect symbol', warning.profile, warning.id);
-      case 'unknownWhenKind':
-        return vscode.l10n.t('record {0}: unknown when.kind, record ignored', warning.id);
-      case 'emptyMixedScript':
-        return vscode.l10n.t('record {0}: empty when.scripts, record ignored', warning.id);
-    }
-  }
-
-  private formatSettingsError(error: SettingsError): string {
-    switch (error.code) {
-      case 'unknownProfile':
-        return vscode.l10n.t('unknown profile in settings: {0}', error.value);
-      case 'unknownRecord':
-        return vscode.l10n.t('unknown record in settings: {0}', error.value);
-      case 'invalidSeverity':
-        return vscode.l10n.t('invalid severity in settings: {0}', error.value);
-    }
-  }
-
-  // ---------------------------------------------------------------- state
-
-  private getSettings(uri: vscode.Uri): SettingsOverrides {
-    const cfg = this.getConfiguration(uri);
-    const profile = cfg.get<string>('profile', 'default');
-    const recordsEnabled = cfg.get<string[]>('records.enabled', []);
-    const recordsDisabled = cfg.get<string[]>('records.disabled', []);
-    const rawSeverity = cfg.get<Record<string, string>>('severityOverrides', {});
-    const severityOverrides: Record<string, Severity> = {};
-    for (const [id, value] of Object.entries(rawSeverity)) {
-      if (isSeverity(value)) severityOverrides[id] = value;
-    }
-    return {
-      profile,
-      recordsEnabled,
-      recordsDisabled,
-      severityOverrides,
-    };
-  }
-
-  private fileDisabledKey(uri: vscode.Uri): string {
-    return `symbolWand.allowed.${uri.toString()}`;
-  }
-
-  private getFileDisabled(uri: vscode.Uri): string[] {
-    return this.context.workspaceState.get<string[]>(this.fileDisabledKey(uri), []);
-  }
-
-  private getResolved(uri: vscode.Uri): {
-    config: Config;
-    resolved: ResolveResult;
-    fileDisabled: string[];
-  } | null {
-    const folderState = this.folderFor(uri);
-    if (!folderState || !folderState.config) return null;
-    const config = folderState.config;
-    const settings = this.getSettings(uri);
-    const fileDisabled = this.getFileDisabled(uri);
-    const resolved = resolveState(config, settings, fileDisabled);
-    for (const error of resolved.errors) {
-      const key = this.folderKey(uri) + '|' + this.formatSettingsError(error);
-      if (!this.shownSettingsErrors.has(key)) {
-        this.shownSettingsErrors.add(key);
-        this.output.appendLine(this.formatSettingsError(error));
-        void vscode.window.showWarningMessage(
-          vscode.l10n.t('Symbol Wand: {0}', this.formatSettingsError(error)),
-        );
-      }
-    }
-    return { config, resolved, fileDisabled };
-  }
-
-  private stateKey(resolved: ResolvedState, fileDisabled: string[], generation: number): string {
-    const overrides = Object.entries(resolved.severityOverrides)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([id, sev]) => `${id}:${sev}`)
-      .join(',');
-    return [
-      generation,
-      resolved.profileId,
-      resolved.activeCorrect.map((r) => r.id).join(','),
-      resolved.activeIncorrect.map((r) => r.id).join(','),
-      resolved.activeNonPrintable.map((r) => r.id).join(','),
-      [...resolved.allowedNonPrintableIds].join(','),
-      overrides,
-      fileDisabled.join(','),
-    ].join('|');
-  }
-
-  private isExcluded(document: vscode.TextDocument): boolean {
-    const cfg = this.getConfiguration(document.uri);
-    const globs = cfg.get<string[]>('files.exclude', []);
-    const relative = vscode.workspace.asRelativePath(document.uri, false);
-    return matchesAnyGlob(relative, globs) || matchesAnyGlob(document.uri.path, globs);
-  }
-
-  private exceedsSizeLimit(document: vscode.TextDocument): boolean {
-    const cfg = this.getConfiguration(document.uri);
-    const maxKb = cfg.get<number>('files.maxSizeKb', 2048);
-    return document.getText().length > maxKb * 1024;
-  }
+  // ---------------------------------------------------------------- inspection
 
   private inspectionEffective(document: vscode.TextDocument): boolean {
-    const cfg = this.getConfiguration(document.uri);
-    const globalEnabled = cfg.get<boolean>('enabled', true);
     const override = this.context.workspaceState.get<boolean>(
       `symbolWand.inspect.${document.uri.toString()}`,
     );
-    return override !== undefined ? override : globalEnabled;
+    return override !== undefined ? override : true;
   }
 
-  private getAnalysis(document: vscode.TextDocument, editor?: vscode.TextEditor): Analysis | null {
-    const resolvedInfo = this.getResolved(document.uri);
-    if (!resolvedInfo) return null;
-    if (this.exceedsSizeLimit(document)) return null;
+  private isExcluded(document: vscode.TextDocument): boolean {
+    const relative = vscode.workspace.asRelativePath(document.uri, false);
+    return matchesAnyGlob(relative, EXCLUDE_GLOBS) || matchesAnyGlob(document.uri.path, EXCLUDE_GLOBS);
+  }
 
-    const { config, resolved, fileDisabled } = resolvedInfo;
-    const key = this.stateKey(resolved.state, fileDisabled, this.configGeneration);
+  private exceedsSizeLimit(document: vscode.TextDocument): boolean {
+    return document.getText().length > MAX_SIZE_KB * 1024;
+  }
+
+  private getAnalysis(
+    document: vscode.TextDocument,
+    editor?: vscode.TextEditor,
+  ): { resolved: ResolvedDocConfig; findings: Finding[]; partial: boolean } | null {
+    if (this.exceedsSizeLimit(document) || this.isExcluded(document)) return null;
+    const resolved = this.getResolvedConfig(document.uri);
     const uriKey = document.uri.toString();
     const cached = this.cache.get(uriKey);
-    if (cached && cached.version === document.version && cached.stateKey === key) {
+    if (cached && cached.version === document.version && cached.signature === resolved.signature) {
       if (cached.partial) this.scheduleFullAnalysis(document);
-      return { config, resolved, fileDisabled, cache: cached };
+      return { resolved, findings: cached.findings, partial: cached.partial };
     }
 
     const text = document.getText();
-    const cfg = this.getConfiguration(document.uri);
-    const scanVisibleOnly = cfg.get<boolean>('files.scanVisibleOnly', true);
-
-    if (scanVisibleOnly && text.length > PARTIAL_THRESHOLD) {
+    if (text.length > PARTIAL_THRESHOLD) {
       const targetEditor =
-        editor ??
-        vscode.window.visibleTextEditors.find(
-          (item) => item.document.uri.toString() === uriKey,
-        );
+        editor ?? vscode.window.visibleTextEditors.find((item) => item.document.uri.toString() === uriKey);
       const ranges = targetEditor?.visibleRanges ?? [];
       if (ranges.length > 0) {
         const findings: Finding[] = [];
@@ -621,10 +293,7 @@ class Controller implements vscode.Disposable {
           const start = document.offsetAt(range.start);
           const end = document.offsetAt(range.end);
           const slice = text.slice(start, end);
-          const found = classify(slice, config, resolved.state, {
-            fileStartOffset: start,
-          });
-          for (const finding of found) {
+          for (const finding of classify(slice, resolved.compiled)) {
             findings.push({
               ...finding,
               start: finding.start + start,
@@ -632,44 +301,41 @@ class Controller implements vscode.Disposable {
             });
           }
         }
-        const entry: DocCache = {
+        const deduped = dedupeFindings(findings);
+        this.cache.set(uriKey, {
           version: document.version,
-          stateKey: key,
-          findings: dedupeFindings(findings),
+          signature: resolved.signature,
+          findings: deduped,
           partial: true,
-        };
-        this.cache.set(uriKey, entry);
+        });
         this.scheduleFullAnalysis(document);
-        return { config, resolved, fileDisabled, cache: entry };
+        return { resolved, findings: deduped, partial: true };
       }
     }
 
-    const findings = classify(text, config, resolved.state);
-    const entry: DocCache = {
+    const findings = classify(text, resolved.compiled);
+    this.cache.set(uriKey, {
       version: document.version,
-      stateKey: key,
+      signature: resolved.signature,
       findings,
       partial: false,
-    };
-    this.cache.set(uriKey, entry);
-    return { config, resolved, fileDisabled, cache: entry };
+    });
+    return { resolved, findings, partial: false };
   }
 
   private scheduleFullAnalysis(document: vscode.TextDocument): void {
     const uriKey = document.uri.toString();
     if (this.fullTimers.has(uriKey)) return;
+    const requestedVersion = document.version;
     const timer = setTimeout(() => {
       this.fullTimers.delete(uriKey);
-      const resolvedInfo = this.getResolved(document.uri);
-      if (!resolvedInfo) return;
-      if (this.exceedsSizeLimit(document)) return;
-      const { config, resolved, fileDisabled } = resolvedInfo;
-      const key = this.stateKey(resolved.state, fileDisabled, this.configGeneration);
-      const text = document.getText();
-      const findings = classify(text, config, resolved.state);
+      if (document.version !== requestedVersion) return;
+      if (this.exceedsSizeLimit(document) || this.isExcluded(document)) return;
+      const resolved = this.getResolvedConfig(document.uri);
+      const findings = classify(document.getText(), resolved.compiled);
       this.cache.set(uriKey, {
         version: document.version,
-        stateKey: key,
+        signature: resolved.signature,
         findings,
         partial: false,
       });
@@ -682,19 +348,10 @@ class Controller implements vscode.Disposable {
     this.fullTimers.set(uriKey, timer);
   }
 
-  // ---------------------------------------------------------------- rendering
-
-  private invalidateForDocument(document: vscode.TextDocument): void {
-    const uriKey = document.uri.toString();
-    this.cache.delete(uriKey);
-  }
-
   private scheduleRender(document: vscode.TextDocument, delay?: number): void {
     const uriKey = document.uri.toString();
     const existing = this.renderTimers.get(uriKey);
     if (existing !== undefined) clearTimeout(existing);
-    const cfg = this.getConfiguration(document.uri);
-    const wait = delay ?? cfg.get<number>('diagnostics.delayMs', 300);
     const timer = setTimeout(() => {
       this.renderTimers.delete(uriKey);
       const editor = vscode.window.visibleTextEditors.find(
@@ -705,7 +362,7 @@ class Controller implements vscode.Disposable {
       if (vscode.window.activeTextEditor?.document.uri.toString() === uriKey) {
         this.updateStatusBar(editor);
       }
-    }, Math.max(0, wait));
+    }, Math.max(0, delay ?? DIAGNOSTICS_DELAY_MS));
     this.renderTimers.set(uriKey, timer);
   }
 
@@ -716,179 +373,114 @@ class Controller implements vscode.Disposable {
     this.updateStatusBar(vscode.window.activeTextEditor);
   }
 
-  private renderEditor(editor: vscode.TextEditor, refreshDiagnostics = true): void {
+  private renderEditor(editor: vscode.TextEditor): void {
     const document = editor.document;
-    const allTypes = this.decorationTypes;
     const clearAll = (): void => {
-      for (const type of Object.values(allTypes)) {
+      for (const type of Object.values(this.decorationTypes)) {
         editor.setDecorations(type, []);
       }
     };
 
     if (!this.inspectionEffective(document)) {
       clearAll();
-      if (refreshDiagnostics) this.publishDiagnostics(document, []);
+      this.publishDiagnostics(document, []);
       if (vscode.window.activeTextEditor === editor) this.updateStatusBar(editor, 'off');
-      return;
-    }
-    if (this.isExcluded(document) || this.exceedsSizeLimit(document)) {
-      clearAll();
-      if (refreshDiagnostics) this.publishDiagnostics(document, []);
-      if (vscode.window.activeTextEditor === editor) {
-        this.updateStatusBar(editor, 'off');
-      }
       return;
     }
 
     const analysis = this.getAnalysis(document, editor);
-    const folderState = this.folderFor(document.uri);
-    if (!analysis || !folderState) {
+    if (!analysis) {
       clearAll();
-      if (refreshDiagnostics) this.publishDiagnostics(document, []);
-      if (vscode.window.activeTextEditor === editor) this.updateStatusBar(editor, 'error');
+      this.publishDiagnostics(document, []);
+      if (vscode.window.activeTextEditor === editor) this.updateStatusBar(editor, 'off');
       return;
     }
 
-    const cfg = this.getConfiguration(document.uri);
-    const mode = cfg.get<string>('display.mode', 'both');
-    const ghostLabels = cfg.get<boolean>('display.ghostLabels', true);
-    const background = cfg.get<boolean>('display.background', false);
-    const showMinimap = cfg.get<boolean>('display.minimap', false);
-    const maxDecorations = Math.max(1, cfg.get<number>('display.maxDecorations', 2000));
-    const findings = analysis.cache.findings;
-    const capped = findings.slice(0, maxDecorations);
-
-    const underlineInfo: vscode.DecorationOptions[] = [];
-    const underlineWarning: vscode.DecorationOptions[] = [];
-    const underlineError: vscode.DecorationOptions[] = [];
+    const findings = analysis.findings;
+    const capped = findings.slice(0, MAX_DECORATIONS);
+    const underlines: vscode.DecorationOptions[] = [];
     const labels: vscode.DecorationOptions[] = [];
-    const backgrounds: vscode.DecorationOptions[] = [];
     const overviews: vscode.DecorationOptions[] = [];
 
     const cursorLines = new Set<number>();
-    for (const selection of editor.selections) {
-      cursorLines.add(selection.active.line);
-    }
+    for (const selection of editor.selections) cursorLines.add(selection.active.line);
 
-    const pushUnderline = (finding: Finding): void => {
+    let index = 0;
+    while (index < capped.length) {
+      const finding = capped[index] as Finding;
       const range = new vscode.Range(
         document.positionAt(finding.start),
         document.positionAt(finding.end),
       );
-      const option: vscode.DecorationOptions = { range };
-      if (finding.severity === 'error') underlineError.push(option);
-      else if (finding.severity === 'info') underlineInfo.push(option);
-      else underlineWarning.push(option);
-    };
+      underlines.push({ range });
+      overviews.push({ range });
 
-    let labelIndex = 0;
-    while (labelIndex < capped.length) {
-      const finding = capped[labelIndex] as Finding;
-      const range = new vscode.Range(
-        document.positionAt(finding.start),
-        document.positionAt(finding.end),
-      );
-      if (background) backgrounds.push({ range });
-      if (showMinimap) overviews.push({ range });
-
-      if (finding.set === 'nonPrintable') {
+      if (finding.invisible) {
         let groupEnd = finding.end;
         let count = 1;
-        let next = labelIndex + 1;
+        let next = index + 1;
         while (next < capped.length) {
           const candidate = capped[next] as Finding;
-          if (candidate.set !== 'nonPrintable' || candidate.start !== groupEnd) break;
+          if (!candidate.invisible || candidate.start !== groupEnd) break;
           groupEnd = candidate.end;
           count++;
           next++;
         }
-        if ((mode === 'label' || mode === 'both') && ghostLabels) {
-          const groupRange = new vscode.Range(
-            document.positionAt(finding.start),
-            document.positionAt(groupEnd),
-          );
-          const lines = new Set<number>();
-          for (let line = groupRange.start.line; line <= groupRange.end.line; line++) {
-            lines.add(line);
-          }
-          const nearCursor = [...lines].some((line) => cursorLines.has(line));
-          if (!nearCursor) {
-            const content = count > 1 ? `${finding.rule} ×${count}` : finding.rule;
-            labels.push({
-              range: groupRange,
-              renderOptions: {
-                after: {
-                  contentText: content,
-                  color: new vscode.ThemeColor('editorCodeLens.foreground'),
-                  backgroundColor: new vscode.ThemeColor('editorWidget.background'),
-                  border: '1px solid',
-                  borderColor: new vscode.ThemeColor('editorWidget.border'),
-                  margin: '0 0 0 0.2em',
-                  fontStyle: 'italic',
-                },
+        const groupRange = new vscode.Range(
+          document.positionAt(finding.start),
+          document.positionAt(groupEnd),
+        );
+        const nearCursor =
+          cursorLines.has(groupRange.start.line) || cursorLines.has(groupRange.end.line);
+        if (!nearCursor) {
+          const name = this.findingName(finding);
+          const content = count > 1 ? `${name} ×${count}` : name;
+          labels.push({
+            range: groupRange,
+            renderOptions: {
+              after: {
+                contentText: content,
+                color: new vscode.ThemeColor('editorCodeLens.foreground'),
+                backgroundColor: new vscode.ThemeColor('editorWidget.background'),
+                border: '1px solid',
+                borderColor: new vscode.ThemeColor('editorWidget.border'),
+                margin: '0 0 0 0.2em',
+                fontStyle: 'italic',
               },
-            });
-          }
+            },
+          });
         }
-        labelIndex = next;
+        index = next;
         continue;
       }
-
-      if (mode === 'underline' || mode === 'both') {
-        pushUnderline(finding);
-      }
-      labelIndex++;
+      index++;
     }
 
-    editor.setDecorations(allTypes.underlineInfo, underlineInfo);
-    editor.setDecorations(allTypes.underlineWarning, underlineWarning);
-    editor.setDecorations(allTypes.underlineError, underlineError);
-    editor.setDecorations(allTypes.label, labels);
-    editor.setDecorations(allTypes.background, backgrounds);
-    editor.setDecorations(allTypes.overview, overviews);
-
-    if (refreshDiagnostics) {
-      this.publishDiagnostics(document, findings);
-    }
+    editor.setDecorations(this.decorationTypes.underlineWarning, underlines);
+    editor.setDecorations(this.decorationTypes.label, labels);
+    editor.setDecorations(this.decorationTypes.overview, overviews);
+    this.publishDiagnostics(document, findings);
     if (vscode.window.activeTextEditor === editor) {
-      this.updateStatusBar(editor, undefined, findings.length, findings.length > maxDecorations ? capped.length : undefined);
+      this.updateStatusBar(editor, undefined, findings.length, findings.length > MAX_DECORATIONS ? capped.length : undefined);
     }
   }
 
-  private publishDiagnostics(
-    document: vscode.TextDocument,
-    findings: Finding[],
-    forceClear = false,
-  ): void {
-    const cfg = this.getConfiguration(document.uri);
-    const enabled = cfg.get<boolean>('diagnostics.enabled', true);
-    if (!enabled || forceClear) {
-      this.diagnostics.set(document.uri, []);
-      return;
-    }
-    const minSeverity = cfg.get<Severity>('diagnostics.minSeverity', 'info');
-    const minRank = SEVERITY_RANK[minSeverity] ?? 0;
+  private findingName(finding: Finding): string {
+    return finding.label ?? formatCodepoint(finding.codepoint);
+  }
+
+  private publishDiagnostics(document: vscode.TextDocument, findings: Finding[]): void {
     const entries: vscode.Diagnostic[] = [];
     for (const finding of findings) {
-      if (SEVERITY_RANK[finding.severity] < minRank) continue;
       const range = new vscode.Range(
         document.positionAt(finding.start),
         document.positionAt(finding.end),
       );
-      const severity =
-        finding.severity === 'error'
-          ? vscode.DiagnosticSeverity.Error
-          : finding.severity === 'info'
-            ? vscode.DiagnosticSeverity.Information
-            : vscode.DiagnosticSeverity.Warning;
       const message =
-        finding.set === 'out-of-profile'
-          ? vscode.l10n.t(
-              'Out of profile: {0}',
-              formatCodepoint(finding.codepoint ?? 0),
-            )
-          : vscode.l10n.t('{0} ({1})', finding.label ?? finding.rule, finding.set);
-      const diagnostic = new vscode.Diagnostic(range, message, severity);
+        finding.kind === 'replace'
+          ? vscode.l10n.t('{0}: replace with "{1}"', finding.label ?? finding.rule, finding.replaceWith ?? '')
+          : vscode.l10n.t('Not in allowed list: {0}', formatCodepoint(finding.codepoint));
+      const diagnostic = new vscode.Diagnostic(range, message, vscode.DiagnosticSeverity.Warning);
       diagnostic.source = 'symbol-wand';
       diagnostic.code = finding.rule;
       entries.push(diagnostic);
@@ -898,7 +490,7 @@ class Controller implements vscode.Disposable {
 
   private updateStatusBar(
     editor: vscode.TextEditor | undefined,
-    forced?: 'off' | 'error',
+    forced?: 'off',
     count?: number,
     shown?: number,
   ): void {
@@ -908,15 +500,7 @@ class Controller implements vscode.Disposable {
       this.statusBar.show();
       return;
     }
-    const document = editor.document;
-    const folderState = this.folderFor(document.uri);
-    if (forced === 'error' || (folderState && folderState.error && !folderState.config)) {
-      this.statusBar.text = vscode.l10n.t('$(warning) Symbol Wand: error');
-      this.statusBar.tooltip = folderState?.error ?? vscode.l10n.t('Configuration error');
-      this.statusBar.show();
-      return;
-    }
-    if (forced === 'off' || !this.inspectionEffective(document)) {
+    if (forced === 'off' || !this.inspectionEffective(editor.document)) {
       this.statusBar.text = vscode.l10n.t('$(circle-slash) Symbol Wand: off');
       this.statusBar.tooltip = vscode.l10n.t('Inspection is off');
       this.statusBar.show();
@@ -925,28 +509,24 @@ class Controller implements vscode.Disposable {
     const total = count ?? 0;
     const suffix = shown !== undefined ? ` (${shown})` : '';
     this.statusBar.text = vscode.l10n.t('$(symbol-misc) Symbol Wand: {0}{1}', total, suffix);
-    this.statusBar.tooltip = vscode.l10n.t(
-      'Findings: {0}. Click to open the list.',
-      total,
-    );
+    this.statusBar.tooltip = vscode.l10n.t('Findings: {0}. Click to open the list.', total);
     this.statusBar.show();
   }
 
   // ---------------------------------------------------------------- hover and code actions
 
   private findingAtAsync(document: vscode.TextDocument, offset: number): Finding | null {
-    const resolvedInfo = this.getResolved(document.uri);
-    if (!resolvedInfo) return null;
-    if (this.exceedsSizeLimit(document)) return null;
+    if (!this.inspectionEffective(document)) return null;
+    if (this.exceedsSizeLimit(document) || this.isExcluded(document)) return null;
     const analysis = this.getAnalysis(document);
     if (analysis) {
-      for (const finding of analysis.cache.findings) {
+      for (const finding of analysis.findings) {
         if (finding.start <= offset && offset < finding.end) return finding;
       }
-      if (!analysis.cache.partial) return null;
+      if (!analysis.partial) return null;
     }
-    const text = document.getText();
-    const findings = classify(text, resolvedInfo.config, resolvedInfo.resolved.state);
+    const resolved = this.getResolvedConfig(document.uri);
+    const findings = classify(document.getText(), resolved.compiled);
     for (const finding of findings) {
       if (finding.start <= offset && offset < finding.end) return finding;
     }
@@ -958,7 +538,7 @@ class Controller implements vscode.Disposable {
     position: vscode.Position,
   ): vscode.Hover | undefined {
     if (!this.inspectionEffective(document)) return undefined;
-    if (this.isExcluded(document) || this.exceedsSizeLimit(document)) return undefined;
+    if (this.exceedsSizeLimit(document) || this.isExcluded(document)) return undefined;
     const offset = document.offsetAt(position);
     const finding = this.findingAtAsync(document, offset);
     if (!finding) return undefined;
@@ -967,38 +547,27 @@ class Controller implements vscode.Disposable {
     md.isTrusted = true;
     md.supportHtml = false;
     const lines: string[] = [];
-    if (finding.set === 'out-of-profile') {
-      lines.push(`**out-of-profile**`);
-      lines.push(vscode.l10n.t('Out of profile, {0}', formatCodepoint(finding.codepoint ?? 0)));
-    } else {
+    if (finding.kind === 'replace') {
       lines.push(`**${finding.rule}**`);
-      lines.push(vscode.l10n.t('Set: {0}', finding.set));
-      lines.push(vscode.l10n.t('Severity: {0}', finding.severity));
-      lines.push(vscode.l10n.t('Name: {0}', finding.label ?? ''));
-      lines.push(vscode.l10n.t('Code: {0}', formatCodepoint(finding.codepoint ?? 0)));
-      if (finding.set === 'nonPrintable') {
-        lines.push(vscode.l10n.t('Occupies a position, UTF-16 length: {0}', finding.utf16Length));
-      }
-      lines.push(
-        finding.replaceWith !== null
-          ? vscode.l10n.t('Replacement: {0}', finding.replaceWith)
-          : vscode.l10n.t('Replacement: not defined'),
-      );
+      lines.push(vscode.l10n.t('Code: {0}', formatCodepoint(finding.codepoint)));
+      lines.push(vscode.l10n.t('Replacement: {0}', finding.replaceWith ?? ''));
+    } else {
+      lines.push('**not-allowed**');
+      lines.push(vscode.l10n.t('Not in allowed list: {0}', formatCodepoint(finding.codepoint)));
+      lines.push(vscode.l10n.t('Code: {0}', formatCodepoint(finding.codepoint)));
+    }
+    if (finding.invisible) {
+      lines.push(vscode.l10n.t('Occupies a position, UTF-16 length: {0}', finding.utf16Length));
     }
     md.appendMarkdown(lines.join('  \n'));
 
-    const actions: string[] = [];
-    if (finding.set !== 'out-of-profile' && finding.recordId) {
-      const arg = encodeURIComponent(
-        JSON.stringify([{ uri: document.uri.toString(), recordId: finding.recordId, start: finding.start }]),
-      );
-      actions.push(
-        `[${vscode.l10n.t('Allow in file')}](command:symbolWand.allowInFile?${arg})`,
-      );
-      actions.push(
-        `[${vscode.l10n.t('Disable record')}](command:symbolWand.allowInWorkspace?${arg})`,
-      );
-    }
+    const arg = encodeURIComponent(
+      JSON.stringify([{ uri: document.uri.toString(), start: finding.start, end: finding.end }]),
+    );
+    const actions: string[] = [
+      `[${vscode.l10n.t('Allow in file')}](command:symbolWand.allowInFile?${arg})`,
+      `[${vscode.l10n.t('Allow in workspace')}](command:symbolWand.allowInWorkspace?${arg})`,
+    ];
     if (finding.replaceWith !== null) {
       actions.push(
         `[${vscode.l10n.t('Preview replacement')}](command:symbolWand.previewReplace?${encodeURIComponent(
@@ -1006,9 +575,7 @@ class Controller implements vscode.Disposable {
         )})`,
       );
     }
-    actions.push(
-      `[${vscode.l10n.t('Details')}](command:symbolWand.openDocs)`,
-    );
+    actions.push(`[${vscode.l10n.t('Details')}](command:symbolWand.openDocs)`);
     md.appendMarkdown('\n\n' + actions.join(' · '));
 
     const range = new vscode.Range(
@@ -1020,10 +587,9 @@ class Controller implements vscode.Disposable {
 
   private provideCodeActions(
     document: vscode.TextDocument,
-    range: vscode.Range,
+    _range: vscode.Range,
     context: vscode.CodeActionContext,
   ): vscode.CodeAction[] {
-    void range;
     const actions: vscode.CodeAction[] = [];
     const seen = new Set<string>();
     for (const diagnostic of context.diagnostics) {
@@ -1033,13 +599,8 @@ class Controller implements vscode.Disposable {
       seen.add(rule);
       const finding = this.findingAtAsync(document, document.offsetAt(diagnostic.range.start));
       if (!finding) continue;
-      const arg: FindingArg = {
-        uri: document.uri.toString(),
-        recordId: finding.recordId ?? undefined,
-        start: finding.start,
-        end: finding.end,
-      };
-      if (finding.set === 'incorrect' && finding.replaceWith !== null) {
+      const arg: FindingArg = { uri: document.uri.toString(), start: finding.start, end: finding.end };
+      if (finding.replaceWith !== null) {
         const action = new vscode.CodeAction(
           vscode.l10n.t('Symbol Wand: replace {0} with "{1}"', finding.rule, finding.replaceWith),
           vscode.CodeActionKind.QuickFix,
@@ -1052,28 +613,26 @@ class Controller implements vscode.Disposable {
         action.diagnostics = [diagnostic];
         actions.push(action);
       }
-      if (finding.set !== 'out-of-profile' && finding.recordId) {
-        const allowFile = new vscode.CodeAction(
-          vscode.l10n.t('Symbol Wand: allow {0} in file', finding.rule),
-          vscode.CodeActionKind.QuickFix,
-        );
-        allowFile.command = {
-          command: 'symbolWand.allowInFile',
-          title: vscode.l10n.t('Allow in file'),
-          arguments: [arg],
-        };
-        actions.push(allowFile);
-        const disable = new vscode.CodeAction(
-          vscode.l10n.t('Symbol Wand: disable record {0}', finding.rule),
-          vscode.CodeActionKind.QuickFix,
-        );
-        disable.command = {
-          command: 'symbolWand.allowInWorkspace',
-          title: vscode.l10n.t('Disable record'),
-          arguments: [arg],
-        };
-        actions.push(disable);
-      }
+      const allowFile = new vscode.CodeAction(
+        vscode.l10n.t('Symbol Wand: allow {0} in file', finding.rule),
+        vscode.CodeActionKind.QuickFix,
+      );
+      allowFile.command = {
+        command: 'symbolWand.allowInFile',
+        title: vscode.l10n.t('Allow in file'),
+        arguments: [arg],
+      };
+      actions.push(allowFile);
+      const allowWorkspace = new vscode.CodeAction(
+        vscode.l10n.t('Symbol Wand: allow {0} in workspace', finding.rule),
+        vscode.CodeActionKind.QuickFix,
+      );
+      allowWorkspace.command = {
+        command: 'symbolWand.allowInWorkspace',
+        title: vscode.l10n.t('Allow in workspace'),
+        arguments: [arg],
+      };
+      actions.push(allowWorkspace);
     }
     return actions;
   }
@@ -1084,13 +643,9 @@ class Controller implements vscode.Disposable {
     const editor = vscode.window.activeTextEditor;
     if (!editor) return;
     const document = editor.document;
-    const cfg = this.getConfiguration(document.uri);
-    const globalEnabled = cfg.get<boolean>('enabled', true);
     const key = `symbolWand.inspect.${document.uri.toString()}`;
-    const current = this.context.workspaceState.get<boolean>(key);
-    const effective = current !== undefined ? current : globalEnabled;
-    const next = !effective;
-    await this.context.workspaceState.update(key, next);
+    const effective = this.inspectionEffective(document);
+    await this.context.workspaceState.update(key, !effective);
     this.renderEditor(editor);
     this.updateStatusBar(editor);
   }
@@ -1102,36 +657,23 @@ class Controller implements vscode.Disposable {
       return;
     }
     const document = editor.document;
-    const resolvedInfo = this.getResolved(document.uri);
-    if (!resolvedInfo) {
-      void vscode.window.showWarningMessage(
-        vscode.l10n.t('Symbol Wand: configuration unavailable.'),
-      );
-      return;
-    }
     if (this.exceedsSizeLimit(document)) {
       void vscode.window.showInformationMessage(
         vscode.l10n.t('File exceeds the size limit; inspection is disabled.'),
       );
       return;
     }
-    const findings = classify(document.getText(), resolvedInfo.config, resolvedInfo.resolved.state);
+    const resolved = this.getResolvedConfig(document.uri);
+    const findings = classify(document.getText(), resolved.compiled);
     if (findings.length === 0) {
-      void vscode.window.showInformationMessage(
-        vscode.l10n.t('No suspicious symbols found.'),
-      );
+      void vscode.window.showInformationMessage(vscode.l10n.t('No suspicious symbols found.'));
       return;
     }
     const items: QuickPickFinding[] = findings.map((finding) => {
       const pos = document.positionAt(finding.start);
-      const label = finding.set === 'out-of-profile' ? 'out-of-profile' : finding.rule;
-      const name =
-        finding.set === 'out-of-profile'
-          ? formatCodepoint(finding.codepoint ?? 0)
-          : finding.label ?? '';
       return {
-        label: `${pos.line + 1}:${pos.character + 1}  ${label}  ${name}  ${finding.severity}`,
-        description: finding.set === 'out-of-profile' ? 'out-of-profile' : finding.set,
+        label: `${pos.line + 1}:${pos.character + 1}  ${finding.rule}  ${this.findingName(finding)}  warning`,
+        description: finding.kind === 'replace' ? finding.kind : 'not-allowed',
         finding,
         buttons: [
           {
@@ -1140,11 +682,11 @@ class Controller implements vscode.Disposable {
           },
           {
             iconPath: new vscode.ThemeIcon('circle-slash'),
-            tooltip: vscode.l10n.t('Disable record'),
+            tooltip: vscode.l10n.t('Allow in workspace'),
           },
           {
-            iconPath: new vscode.ThemeIcon('go-to-file'),
-            tooltip: vscode.l10n.t('Open record in configuration'),
+            iconPath: new vscode.ThemeIcon('gear'),
+            tooltip: vscode.l10n.t('Open settings'),
           },
         ],
       };
@@ -1163,17 +705,15 @@ class Controller implements vscode.Disposable {
       if (!finding) return;
       const buttonIndex = event.item.buttons?.indexOf(event.button) ?? -1;
       if (buttonIndex === 0) {
-        void vscode.env.clipboard.writeText(formatCodepoint(finding.codepoint ?? 0));
+        void vscode.env.clipboard.writeText(formatCodepoint(finding.codepoint));
       } else if (buttonIndex === 1) {
-        if (finding.set !== 'out-of-profile' && finding.recordId) {
-          void this.allowInWorkspace({
-            uri: document.uri.toString(),
-            recordId: finding.recordId,
-            start: finding.start,
-          });
-        }
+        void this.allowInWorkspace({
+          uri: document.uri.toString(),
+          start: finding.start,
+          end: finding.end,
+        });
       } else if (buttonIndex === 2) {
-        void this.openConfig({ uri: document.uri.toString() });
+        void this.openSettings();
       }
     });
     quickPick.onDidHide(() => quickPick.dispose());
@@ -1193,7 +733,6 @@ class Controller implements vscode.Disposable {
 
   private async resolveTarget(arg: FindingArg | undefined): Promise<{
     document: vscode.TextDocument;
-    recordId: string | null;
     finding: Finding | null;
   } | null> {
     if (arg?.uri) {
@@ -1201,50 +740,42 @@ class Controller implements vscode.Disposable {
       const document =
         vscode.workspace.textDocuments.find((doc) => doc.uri.toString() === docUri.toString()) ??
         (await vscode.workspace.openTextDocument(docUri));
-      let finding: Finding | null = null;
       if (typeof arg.start === 'number') {
-        finding = this.findingAtAsync(document, arg.start);
-        if (!finding) {
-          const resolvedInfo = this.getResolved(document.uri);
-          if (resolvedInfo) {
-            const all = classify(document.getText(), resolvedInfo.config, resolvedInfo.resolved.state);
-            finding = all.find((item) => item.start === arg.start) ?? null;
-          }
-        }
+        const finding = this.findingAtAsync(document, arg.start);
+        if (finding) return { document, finding };
+        const resolved = this.getResolvedConfig(document.uri);
+        const all = classify(document.getText(), resolved.compiled);
+        return { document, finding: all.find((item) => item.start === arg.start) ?? null };
       }
-      return { document, recordId: arg.recordId ?? finding?.recordId ?? null, finding };
+      return { document, finding: null };
     }
     const editor = vscode.window.activeTextEditor;
     if (!editor) return null;
     const document = editor.document;
     const offset = document.offsetAt(editor.selection.active);
-    const finding = this.findingAtAsync(document, offset);
-    return { document, recordId: finding?.recordId ?? null, finding };
+    return { document, finding: this.findingAtAsync(document, offset) };
   }
 
   private async allowInFile(arg?: FindingArg): Promise<void> {
     const target = await this.resolveTarget(arg);
-    if (!target || !target.recordId || !target.finding || target.finding.set === 'out-of-profile') {
-      void vscode.window.showInformationMessage(
-        vscode.l10n.t('This symbol cannot be allowed here.'),
-      );
+    if (!target || !target.finding) {
+      void vscode.window.showInformationMessage(vscode.l10n.t('Place the cursor on a finding first.'));
       return;
     }
-    const key = this.fileDisabledKey(target.document.uri);
-    const list = this.getFileDisabled(target.document.uri);
-    if (!list.includes(target.recordId)) {
-      await this.context.workspaceState.update(key, [...list, target.recordId]);
+    const token = formatAllowedToken(target.finding.codepoint);
+    const key = this.fileAllowedKey(target.document.uri);
+    const list = this.getFileAllowed(target.document.uri);
+    if (!list.includes(token)) {
+      await this.context.workspaceState.update(key, [...list, token]);
     }
-    this.invalidateForDocument(target.document);
+    this.cache.delete(target.document.uri.toString());
     this.renderVisibleEditors();
   }
 
   private async allowInWorkspace(arg?: FindingArg): Promise<void> {
     const target = await this.resolveTarget(arg);
-    if (!target || !target.recordId || !target.finding || target.finding.set === 'out-of-profile') {
-      void vscode.window.showInformationMessage(
-        vscode.l10n.t('This symbol cannot be allowed here.'),
-      );
+    if (!target || !target.finding) {
+      void vscode.window.showInformationMessage(vscode.l10n.t('Place the cursor on a finding first.'));
       return;
     }
     if (!vscode.workspace.isTrusted) {
@@ -1256,39 +787,21 @@ class Controller implements vscode.Disposable {
     const uri = target.document.uri;
     const folder = vscode.workspace.getWorkspaceFolder(uri);
     const cfg = this.getConfiguration(uri);
-    const current = cfg.get<string[]>('records.disabled', []);
-    if (!current.includes(target.recordId)) {
+    const current = cfg.get<string[]>('allowed', []);
+    const token = formatAllowedToken(target.finding.codepoint);
+    if (!current.includes(token)) {
       await cfg.update(
-        'records.disabled',
-        [...current, target.recordId],
+        'allowed',
+        [...current, token],
         folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Workspace,
       );
     }
-    this.invalidateForDocument(target.document);
-    await this.reloadConfigs(false);
+    this.cache.delete(uri.toString());
+    this.renderVisibleEditors();
   }
 
-  private async openConfig(arg?: FindingArg): Promise<void> {
-    let uri: vscode.Uri | undefined;
-    if (arg?.uri) {
-      uri = vscode.Uri.parse(arg.uri);
-    } else if (arg?.recordId && vscode.window.activeTextEditor) {
-      uri = vscode.window.activeTextEditor.document.uri;
-    } else {
-      uri = vscode.window.activeTextEditor?.document.uri;
-    }
-    const state = uri ? this.folderFor(uri) : this.folders.values().next().value;
-    if (!state || !state.configUri) {
-      void vscode.window.showWarningMessage(vscode.l10n.t('Symbol Wand: configuration not found.'));
-      return;
-    }
-    const document = await vscode.workspace.openTextDocument(state.configUri);
-    await vscode.window.showTextDocument(document, { preview: true });
-    if (!state.isCustom) {
-      void vscode.window.showInformationMessage(
-        vscode.l10n.t('Opened the bundled configuration in read-only form.'),
-      );
-    }
+  private async openSettings(): Promise<void> {
+    await vscode.commands.executeCommand('workbench.action.openSettings', SETTINGS_SECTION);
   }
 
   private async openDocs(): Promise<void> {
@@ -1330,52 +843,33 @@ class Controller implements vscode.Disposable {
       );
       return;
     }
-    const resolvedInfo = this.getResolved(document.uri);
-    if (!resolvedInfo) {
-      void vscode.window.showWarningMessage(
-        vscode.l10n.t('Symbol Wand: configuration unavailable.'),
-      );
-      return;
-    }
-    const { config, resolved } = resolvedInfo;
-    if (resolved.state.replaceCandidates.length === 0) {
+    const resolved = this.getResolvedConfig(document.uri);
+    if (resolved.compiled.replaceRules.length === 0) {
       void vscode.window.showInformationMessage(
-        vscode.l10n.t('Symbol Wand: nothing to replace in the active profile.'),
+        vscode.l10n.t('Symbol Wand: no replacement rules configured.'),
       );
       return;
     }
-
-    const cfg = this.getConfiguration(document.uri);
     if (await this.isReadOnly(document)) {
-      void vscode.window.showWarningMessage(
-        vscode.l10n.t('Symbol Wand: the file is read-only.'),
-      );
+      void vscode.window.showWarningMessage(vscode.l10n.t('Symbol Wand: the file is read-only.'));
       return;
     }
     if (this.isExcluded(document)) {
       const proceed = await vscode.window.showWarningMessage(
-        vscode.l10n.t('Symbol Wand: this file is in files.exclude. Continue with replacement?'),
+        vscode.l10n.t('Symbol Wand: this file is in the exclusion list. Continue with replacement?'),
         { modal: true },
         vscode.l10n.t('Continue'),
       );
       if (proceed !== vscode.l10n.t('Continue')) return;
     }
+
     const selection = editor.selections.find((item) => !item.isEmpty);
-    const scopeIsDocument = !selection;
     let scopeStart: number;
     let scopeEnd: number;
-
     if (selection) {
       scopeStart = document.offsetAt(selection.start);
       scopeEnd = document.offsetAt(selection.end);
     } else {
-      const defaultScope = cfg.get<string>('replace.defaultScope', 'selection');
-      if (defaultScope !== 'document') {
-        void vscode.window.showInformationMessage(
-          vscode.l10n.t('Symbol Wand: select a fragment or enable document scope.'),
-        );
-        return;
-      }
       if (this.exceedsSizeLimit(document)) {
         void vscode.window.showInformationMessage(
           vscode.l10n.t('Symbol Wand: file exceeds the size limit. Select a fragment to replace.'),
@@ -1388,14 +882,9 @@ class Controller implements vscode.Disposable {
 
     const text = document.getText();
     const versionAtPlan = document.version;
-    const plan = computeReplacePlan(text, config, resolved.state, scopeStart, scopeEnd);
+    const plan = computeReplacePlan(text, resolved.compiled, scopeStart, scopeEnd);
 
-    const previewSetting = forcePreview ? 'always' : cfg.get<string>('replace.preview', 'document');
-    const needPreview =
-      plan.total > 0 &&
-      (previewSetting === 'always' || (previewSetting === 'document' && scopeIsDocument));
-
-    if (needPreview) {
+    if (forcePreview && plan.total > 0) {
       const applied = await this.showPreview(document, plan);
       if (!applied) return;
     }
@@ -1424,14 +913,14 @@ class Controller implements vscode.Disposable {
       }
     }
 
-    const report = this.buildReport(plan, cfg.get<boolean>('replace.reportUntouched', true));
+    const report = this.buildReport(plan);
     this.output.appendLine(report);
     void vscode.window.showInformationMessage(
       plan.total > 0
         ? vscode.l10n.t('Symbol Wand: replaced {0}. Report is in the Symbol Wand output channel.', plan.total)
         : vscode.l10n.t('Symbol Wand: no replacements made (0).'),
     );
-    this.invalidateForDocument(document);
+    this.cache.delete(document.uri.toString());
     const activeEditor = vscode.window.activeTextEditor;
     if (activeEditor && activeEditor.document.uri.toString() === document.uri.toString()) {
       this.renderEditor(activeEditor);
@@ -1464,25 +953,23 @@ class Controller implements vscode.Disposable {
     return choice === applyLabel;
   }
 
-  private buildReport(plan: ReplacePlan, reportUntouched: boolean): string {
+  private buildReport(plan: ReplacePlan): string {
     const lines: string[] = [];
     lines.push(vscode.l10n.t('Replaced: {0}', plan.total));
     for (const item of plan.counts) {
-      lines.push(`  ${item.id}  ${item.count}`);
+      lines.push(`  ${item.label}  ${item.count}`);
     }
-    if (reportUntouched) {
-      lines.push('');
-      lines.push(vscode.l10n.t('Untouched suspicious: {0}', plan.untouched.length));
-      for (const finding of plan.untouched) {
-        const position = offsetToPosition(plan.fullAfter, finding.start);
-        const label =
-          finding.set === 'out-of-profile'
-            ? `out-of-profile (${formatCodepoint(finding.codepoint ?? 0)})`
-            : finding.rule;
-        lines.push(
-          `  ${label}  ${vscode.l10n.t('line {0}, column {1}', position.line + 1, position.character + 1)}`,
-        );
-      }
+    lines.push('');
+    lines.push(vscode.l10n.t('Untouched suspicious: {0}', plan.untouched.length));
+    for (const finding of plan.untouched) {
+      const position = offsetToPosition(plan.fullAfter, finding.start);
+      const label =
+        finding.kind === 'replace'
+          ? finding.label ?? finding.rule
+          : `not-allowed (${formatCodepoint(finding.codepoint)})`;
+      lines.push(
+        `  ${label}  ${vscode.l10n.t('line {0}, column {1}', position.line + 1, position.character + 1)}`,
+      );
     }
     return lines.join('\n');
   }
@@ -1500,12 +987,10 @@ class Controller implements vscode.Disposable {
       (doc) => doc.uri.toString() === uri.toString(),
     );
     if (!document) return;
-    const resolvedInfo = this.getResolved(uri);
-    if (!resolvedInfo) return;
-    const text = document.getText();
-    const matches = classify(text, resolvedInfo.config, resolvedInfo.resolved.state);
-    const finding = matches.find(
-      (item) => item.start === arg.start && item.end === arg.end && item.set === 'incorrect',
+    const resolved = this.getResolvedConfig(uri);
+    const findings = classify(document.getText(), resolved.compiled);
+    const finding = findings.find(
+      (item) => item.start === arg.start && item.end === arg.end && item.kind === 'replace',
     );
     if (!finding || finding.replaceWith === null) return;
     const edit = new vscode.WorkspaceEdit();

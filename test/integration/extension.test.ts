@@ -33,11 +33,13 @@ suite('Symbol Wand extension', () => {
     assert.strictEqual(document.version, 1);
   });
 
-  test('configuration contributes the documented settings', () => {
-    const configuration = vscode.workspace.getConfiguration('symbolWand');
-    assert.strictEqual(configuration.get('enabled'), true);
-    assert.strictEqual(configuration.get('profile'), 'default');
-    assert.strictEqual(configuration.get('replace.reportUntouched'), true);
-    assert.strictEqual(configuration.get('display.mode'), 'both');
+  test('configuration contributes only allowed and replace settings', () => {
+    const configuration = vscode.workspace.getConfiguration('symbol-wand');
+    const allowed = configuration.get<string[]>('allowed');
+    const replace = configuration.get<Array<{ label: string; codepoints: string[]; replaceWith: string }>>('replace');
+    assert.ok(Array.isArray(allowed) && allowed.length > 0);
+    assert.ok(Array.isArray(replace) && replace.length > 0);
+    assert.strictEqual(configuration.get('profile'), undefined);
+    assert.strictEqual(configuration.get('enabled'), undefined);
   });
 });

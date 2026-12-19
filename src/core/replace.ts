@@ -1,15 +1,14 @@
-import { Config, Finding, ResolvedState } from './types';
-import { classify, findIncorrectMatches } from './classify';
+import { Finding } from './types';
+import { classify, CompiledConfig, findReplacements } from './classify';
 
 export interface ReplaceEdit {
   start: number;
   end: number;
-  recordId: string;
+  ruleLabel: string;
   replacement: string;
 }
 
 export interface RuleCount {
-  id: string;
   label: string;
   count: number;
 }
@@ -28,31 +27,30 @@ export interface ReplacePlan {
 
 export function computeReplacePlan(
   text: string,
-  config: Config,
-  state: ResolvedState,
+  compiled: CompiledConfig,
   scopeStart: number,
   scopeEnd: number,
 ): ReplacePlan {
   const start = Math.max(0, Math.min(scopeStart, text.length));
   const end = Math.max(start, Math.min(scopeEnd, text.length));
-  const matches = findIncorrectMatches(text, state, start, end);
+  const matches = findReplacements(text, compiled, start, end);
 
-  const countsById = new Map<string, RuleCount>();
-  for (const record of state.replaceCandidates) {
-    countsById.set(record.id, { id: record.id, label: record.label, count: 0 });
+  const countsByLabel = new Map<string, RuleCount>();
+  for (const rule of compiled.replaceRules) {
+    if (!countsByLabel.has(rule.label)) {
+      countsByLabel.set(rule.label, { label: rule.label, count: 0 });
+    }
   }
 
   const edits: ReplaceEdit[] = [];
   for (const match of matches) {
-    const replacement = match.record.replaceWith;
-    if (replacement === undefined || replacement.length === 0) continue;
-    const entry = countsById.get(match.record.id);
+    const entry = countsByLabel.get(match.rule.label);
     if (entry) entry.count++;
     edits.push({
       start: match.start,
       end: match.end,
-      recordId: match.record.id,
-      replacement,
+      ruleLabel: match.rule.label,
+      replacement: match.rule.replaceWith,
     });
   }
 
@@ -66,13 +64,9 @@ export function computeReplacePlan(
 
   const fullAfter = text.slice(0, start) + after + text.slice(end);
   const afterScopeEnd = start + after.length;
-
-  const remaining = classify(fullAfter, config, state);
-  const untouched = remaining.filter(
+  const untouched = classify(fullAfter, compiled).filter(
     (finding) => finding.start >= start && finding.end <= afterScopeEnd,
   );
-
-  const counts = [...countsById.values()];
 
   return {
     scopeStart: start,
@@ -81,7 +75,7 @@ export function computeReplacePlan(
     after,
     fullAfter,
     edits,
-    counts,
+    counts: [...countsByLabel.values()],
     total: edits.length,
     untouched,
   };
@@ -103,18 +97,4 @@ export function offsetToPosition(text: string, offset: number): LineColumn {
     }
   }
   return { line, character: clamped - lineStart };
-}
-
-export function applyEditsToString(
-  text: string,
-  edits: readonly ReplaceEdit[],
-): string {
-  let result = '';
-  let cursor = 0;
-  for (const edit of edits) {
-    result += text.slice(cursor, edit.start) + edit.replacement;
-    cursor = edit.end;
-  }
-  result += text.slice(cursor);
-  return result;
 }

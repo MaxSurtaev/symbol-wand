@@ -1,453 +1,275 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { parseConfig } from '../../src/core/config';
-import { classify, resolveState, formatCodepoint } from '../../src/core/classify';
+import { buildConfig, parseAllowed, parseReplace } from '../../src/core/config';
+import {
+  classify,
+  compileConfig,
+  formatAllowedToken,
+  formatCodepoint,
+  isInvisibleCodepoint,
+} from '../../src/core/classify';
 import { computeReplacePlan, offsetToPosition } from '../../src/core/replace';
 import { matchesAnyGlob } from '../../src/core/glob';
-import { Config, Finding, ResolvedState } from '../../src/core/types';
+import { Finding, SimpleConfig } from '../../src/core/types';
 
-function loadDefault(): Config {
-  const raw: unknown = JSON.parse(readFileSync('config/symbol-wand.default.json', 'utf-8'));
-  const parsed = parseConfig(raw);
-  assert.equal(parsed.ok, true, parsed.ok ? '' : JSON.stringify(parsed.errors));
-  if (!parsed.ok) throw new Error('unreachable');
-  return parsed.config;
+function loadDefaults(): SimpleConfig {
+  const pkg = JSON.parse(readFileSync('package.json', 'utf-8')) as {
+    contributes: { configuration: { properties: Record<string, { default: unknown }> } };
+  };
+  const props = pkg.contributes.configuration.properties;
+  const built = buildConfig(props['symbol-wand.allowed']?.default, props['symbol-wand.replace']?.default);
+  assert.equal(built.errors.length, 0, JSON.stringify(built.errors));
+  return built.config;
 }
 
-function resolved(config: Config, profile?: string): ResolvedState {
-  return resolveState(config, profile ? { profile } : {}).state;
+function custom(textAllowed: number[], rules: Array<{ label: string; codepoints: number[]; replaceWith: string }>): SimpleConfig {
+  return {
+    allowed: textAllowed.map((cp) => ({ from: cp, to: cp })),
+    replace: rules,
+  };
 }
 
-function rules(findings: Finding[]): string[] {
-  return findings.map((item) => item.rule);
+function cp(value: number): string {
+  return String.fromCodePoint(value);
 }
 
-test('default configuration is valid', () => {
-  const config = loadDefault();
-  assert.equal(config.profiles.has('default'), true);
-  assert.equal(config.profiles.has('strict'), true);
-  assert.equal(config.warnings.length, 0, JSON.stringify(config.warnings));
+test('default settings from package.json are valid', () => {
+  const config = loadDefaults();
+  assert.ok(config.allowed.length > 0);
+  assert.ok(config.replace.some((rule) => rule.label === 'Длинное тире'));
+  assert.ok(config.replace.some((rule) => rule.label === 'Короткое тире' && rule.codepoints.includes(8211)));
+  assert.equal(config.replace.some((rule) => 'when' in rule), false);
 });
 
-test('validation rejects broken configurations', () => {
-  const base = (): Record<string, any> => ({
-    schemaVersion: 1,
-    defaultProfile: 'p',
-    sets: {
-      correctPrintable: { ok: { label: 'ok', codepoints: [65] } },
-      incorrect: { bad: { label: 'bad', codepoints: [66], replaceWith: 'x' } },
-      nonPrintable: { np: { label: 'np', codepoints: [67] } },
-    },
-    profiles: {
-      p: {
-        label: 'P',
-        correctPrintable: ['ok'],
-        incorrect: ['bad'],
-        nonPrintable: ['np'],
-        allowedNonPrintable: [],
-        severityOverrides: {},
-      },
-    },
-  });
+test('allowed parsing supports comma lists, ranges and errors', () => {
+  const parsed = parseAllowed(['0009,000A,000D', '0020-007E', '2500 - 257F']);
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.ranges.length, 5);
+  const compiled = compileConfig({ allowed: parsed.ranges, replace: [] });
+  assert.equal(compiled.allowed.contains(0x09), true);
+  assert.equal(compiled.allowed.contains(0x7e), true);
+  assert.equal(compiled.allowed.contains(0x7f), false);
+  assert.equal(compiled.allowed.contains(0x2500), true);
+  assert.equal(compiled.allowed.contains(0x257f), true);
+  assert.equal(compiled.allowed.contains(0x2580), false);
 
-  const expectError = (mutate: (raw: Record<string, any>) => void, code: string): void => {
-    const raw = base();
-    mutate(raw);
-    const result = parseConfig(raw);
-    assert.equal(result.ok, false, `expected failure ${code}`);
-    if (!result.ok) {
-      assert.ok(
-        result.errors.some((error) => error.code === code),
-        `expected ${code}, got ${JSON.stringify(result.errors)}`,
-      );
-    }
-  };
-
-  expectError((raw) => { raw.schemaVersion = 99; }, 'unsupportedSchemaVersion');
-  expectError((raw) => { raw.sets.correctPrintable.ok.codepoints = [66]; raw.sets.correctPrintable.bad = { label: 'dup', codepoints: [68] }; }, 'duplicateId');
-  expectError((raw) => { raw.defaultProfile = 'missing'; }, 'unknownDefaultProfile');
-  expectError((raw) => { raw.profiles.p.incorrect = ['missing']; }, 'unknownProfileReference');
-  expectError((raw) => { raw.profiles.p.incorrect = ['np']; }, 'unknownProfileReference');
-  expectError((raw) => { raw.profiles.p.allowedNonPrintable = ['bad']; }, 'allowedNonPrintableOutside');
-  expectError((raw) => { raw.profiles.p.severityOverrides = { missing: 'error' }; }, 'unknownSeverityOverride');
-  expectError((raw) => { delete raw.sets.incorrect.bad.codepoints; }, 'missingSource');
-  expectError((raw) => { raw.sets.incorrect.bad.ranges = [[1, 2]]; }, 'multipleSources');
-  expectError((raw) => { raw.sets.incorrect.bad.codepoints = [0xd800]; }, 'invalidCodepoint');
-  expectError((raw) => { raw.sets.incorrect.bad.codepoints = [0x110000]; }, 'invalidCodepoint');
-  expectError((raw) => { delete raw.sets.correctPrintable.ok.codepoints; raw.sets.correctPrintable.ok.ranges = [[10, 5]]; }, 'invalidRange');
-  expectError((raw) => { delete raw.sets.correctPrintable.ok.codepoints; raw.sets.correctPrintable.ok.sequence = [1, 2]; }, 'sequenceOutsideIncorrect');
-  expectError((raw) => { delete raw.sets.incorrect.bad.codepoints; raw.sets.incorrect.bad.sequence = []; }, 'emptySequence');
-  expectError((raw) => { raw.sets.incorrect.bad.replaceWith = ''; }, 'emptyReplaceWith');
-  expectError((raw) => { delete raw.sets.incorrect.bad.replaceWith; }, 'missingReplaceWith');
-  expectError((raw) => { delete raw.sets.incorrect.bad.label; }, 'missingField');
+  assert.ok(parseAllowed('not-an-array').errors.some((error) => error.code === 'notArray'));
+  assert.ok(parseAllowed([123]).errors.some((error) => error.code === 'invalidAllowedEntry'));
+  assert.ok(parseAllowed(['ZZZZ']).errors.some((error) => error.code === 'invalidAllowedToken'));
+  assert.ok(parseAllowed(['0080-0020']).errors.some((error) => error.code === 'invalidAllowedToken'));
+  assert.ok(parseAllowed(['110000']).errors.some((error) => error.code === 'invalidAllowedToken'));
 });
 
-test('validation warnings do not reject the configuration', () => {
-  const raw = {
-    schemaVersion: 1,
-    defaultProfile: 'p',
-    sets: {
-      correctPrintable: { ok: { label: 'ok', codepoints: [65] } },
-      incorrect: {
-        w1: { label: 'w1', codepoints: [66], replaceWith: 'x', when: { kind: 'unknown' } },
-        w2: { label: 'w2', codepoints: [67], replaceWith: 'x', when: { kind: 'mixedScript', scripts: [] } },
-        w3: { label: 'w3', codepoints: [68], replaceWith: 'x' },
-      },
-      nonPrintable: {},
-    },
-    profiles: { p: { label: 'P', correctPrintable: ['ok'], incorrect: ['w1', 'w2', 'w3'], nonPrintable: [], allowedNonPrintable: [] } },
-  };
-  const parsed = parseConfig(raw);
-  assert.equal(parsed.ok, true);
-  if (!parsed.ok) return;
-  assert.ok(parsed.warnings.some((w) => w.code === 'unknownWhenKind' && w.id === 'w1'));
-  assert.ok(parsed.warnings.some((w) => w.code === 'emptyMixedScript' && w.id === 'w2'));
-  const state = resolveState(parsed.config, {}).state;
-  assert.deepEqual(state.activeIncorrect.map((r) => r.id), ['w3']);
+test('replace parsing validates fields and ignores unknown ones', () => {
+  const parsed = parseReplace([
+    { label: 'Стрелка', codepoints: ['U+2190'], replaceWith: '<-', extra: true },
+    { label: 'Тире', codepoints: ['x2014', '0X2013'], replaceWith: '--' },
+  ]);
+  assert.equal(parsed.errors.length, 0);
+  assert.deepEqual(parsed.rules, [
+    { label: 'Стрелка', codepoints: [8592], replaceWith: '<-' },
+    { label: 'Тире', codepoints: [8212, 8211], replaceWith: '--' },
+  ]);
+
+  assert.ok(parseReplace('bad').errors.some((error) => error.code === 'notArray'));
+  assert.ok(parseReplace([null]).errors.some((error) => error.code === 'invalidReplaceEntry'));
+  assert.ok(parseReplace([{ codepoints: ['U+0001'], replaceWith: 'x' }]).errors.some((error) => error.code === 'missingLabel'));
+  assert.ok(parseReplace([{ label: 'a', codepoints: [], replaceWith: 'x' }]).errors.some((error) => error.code === 'invalidCodepoints'));
+  assert.ok(parseReplace([{ label: 'a', sequence: [1], replaceWith: 'x' }]).errors.some((error) => error.code === 'invalidCodepoints'));
+  assert.ok(parseReplace([{ label: 'a', codepoints: ['U+D800'], replaceWith: 'x' }]).errors.some((error) => error.code === 'invalidCodepoint'));
+  assert.ok(parseReplace([{ label: 'a', codepoints: ['U+110000'], replaceWith: 'x' }]).errors.some((error) => error.code === 'invalidCodepoint'));
+  assert.ok(parseReplace([{ label: 'a', codepoints: ['ZZZZ'], replaceWith: 'x' }]).errors.some((error) => error.code === 'invalidCodepoint'));
+  assert.ok(parseReplace([{ label: 'a', codepoints: [8592], replaceWith: 'x' }]).errors.some((error) => error.code === 'invalidCodepoint'));
+  assert.ok(parseReplace([{ label: 'a', codepoints: ['U+0041'], replaceWith: '' }]).errors.some((error) => error.code === 'emptyReplaceWith'));
 });
 
-test('record not in any profile gives warning', () => {
-  const raw = {
-    schemaVersion: 1,
-    defaultProfile: 'p',
-    sets: {
-      correctPrintable: { ok: { label: 'ok', codepoints: [65] }, unused: { label: 'u', codepoints: [70] } },
-      incorrect: {},
-      nonPrintable: {},
-    },
-    profiles: { p: { label: 'P', correctPrintable: ['ok'], incorrect: [], nonPrintable: [], allowedNonPrintable: [] } },
-  };
-  const parsed = parseConfig(raw);
-  assert.equal(parsed.ok, true);
-  if (!parsed.ok) return;
-  assert.ok(parsed.warnings.some((w) => w.code === 'recordNotInProfile' && w.id === 'unused'));
+test('codepoints accept hex strings in all documented forms', () => {
+  const parsed = parseReplace([
+    { label: 'hex', codepoints: ['U+22EF', 'x22ef', '0x22EF', '22EF', 'u+2192'], replaceWith: '-' },
+  ]);
+  assert.equal(parsed.errors.length, 0);
+  assert.deepEqual(parsed.rules[0]?.codepoints, [0x22ef, 0x22ef, 0x22ef, 0x22ef, 0x2192]);
 });
 
-test('A1/A2: profile decides whether a symbol is suspicious', () => {
-  const config = loadDefault();
-  const emDash = 8212;
-  const text = `a${String.fromCodePoint(emDash)}b`;
-  const strictFindings = classify(text, config, resolved(config, 'strict'));
-  assert.deepEqual(rules(strictFindings), ['em-dash']);
-  const defaultFindings = classify(text, config, resolved(config, 'default'));
-  assert.deepEqual(rules(defaultFindings), []);
+test('classification: allowed, replace rules and not-allowed', () => {
+  const compiled = compileConfig(loadDefaults());
+
+  const allowedText = `a b\t${cp(0x0430)}${cp(0x2500)}`;
+  assert.deepEqual(classify(allowedText, compiled), []);
+
+  const emDash = classify(`a${cp(8212)}b`, compiled);
+  assert.equal(emDash.length, 1);
+  const dash = emDash[0] as Finding;
+  assert.equal(dash.kind, 'replace');
+  assert.equal(dash.label, 'Длинное тире');
+  assert.equal(dash.replaceWith, '--');
+  assert.equal(dash.invisible, false);
+
+  const arrow = classify(cp(8594), compiled)[0] as Finding;
+  assert.equal(arrow.kind, 'replace');
+  assert.equal(arrow.label, 'Стрелка вправо');
+
+  const zwsp = classify(`a${cp(8203)}b`, compiled)[0] as Finding;
+  assert.equal(zwsp.kind, 'not-allowed');
+  assert.equal(zwsp.rule, 'not-allowed');
+  assert.equal(zwsp.label, null);
+  assert.equal(zwsp.invisible, true);
+  assert.equal(zwsp.start, 1);
+  assert.equal(zwsp.end, 2);
+
+  const nbsp = classify(`a${cp(160)}b`, compiled)[0] as Finding;
+  assert.equal(nbsp.kind, 'replace');
+  assert.equal(nbsp.label, 'Неразрывный пробел');
+  assert.equal(nbsp.invisible, true);
+
+  const emoji = classify(cp(0x1f600), compiled)[0] as Finding;
+  assert.equal(emoji.kind, 'not-allowed');
+  assert.equal(emoji.invisible, false);
+  assert.equal(emoji.start, 0);
+  assert.equal(emoji.end, 2);
+  assert.equal(formatCodepoint(emoji.codepoint), 'U+1F600');
 });
 
-test('A3/A4: zero-width-space and consecutive findings', () => {
-  const config = loadDefault();
-  const zwsp = String.fromCodePoint(8203);
-  const text = `a${zwsp}${zwsp}b`;
-  const findings = classify(text, config, resolved(config));
-  assert.deepEqual(rules(findings), ['zero-width-space', 'zero-width-space']);
-  assert.equal(findings[0]?.start, 1);
-  assert.equal(findings[0]?.end, 2);
-  assert.equal(findings[1]?.start, 2);
-  assert.equal(findings[1]?.set, 'nonPrintable');
+test('mixed-script detection is removed: cyrillic letter in latin word is allowed', () => {
+  const compiled = compileConfig(loadDefaults());
+  assert.deepEqual(classify(`p${cp(0x0430)}ypal`, compiled), []);
+  assert.deepEqual(classify('hello мир', compiled), []);
 });
 
-test('allowed non-printable and tab are not flagged', () => {
-  const config = loadDefault();
-  const text = 'a\tb\nc';
-  assert.deepEqual(rules(classify(text, config, resolved(config))), []);
-});
-
-test('bom is allowed at file start but flagged inside', () => {
-  const config = loadDefault();
-  const bom = String.fromCodePoint(65279);
-  assert.deepEqual(rules(classify(`${bom}abc`, config, resolved(config))), []);
-  const inside = classify(`a${bom}bc`, config, resolved(config));
-  assert.deepEqual(rules(inside), ['bom']);
-  assert.equal(inside[0]?.start, 1);
-});
-
-test('A10/A11: mixedScript triggers only inside a mixed word', () => {
-  const config = loadDefault();
-  const cyrillicA = String.fromCodePoint(1072);
-  const mixed = classify(`p${cyrillicA}ypal`, config, resolved(config));
-  assert.deepEqual(rules(mixed), ['cyrillic-a-as-latin']);
-  assert.equal(mixed[0]?.set, 'incorrect');
-  assert.equal(mixed[0]?.replaceWith, 'a');
-
-  const pureLatin = classify('paypal', config, resolved(config));
-  assert.deepEqual(rules(pureLatin), []);
-
-  const bilingual = classify('hello мир', config, resolved(config));
-  assert.deepEqual(rules(bilingual), []);
-});
-
-test('A27: underscore joins word; separate words are independent', () => {
-  const config = loadDefault();
-  const cyrillicA = String.fromCodePoint(1072);
-  const mixed = classify(`p${cyrillicA}ypal_test`, config, resolved(config));
-  assert.deepEqual(rules(mixed), ['cyrillic-a-as-latin']);
-  const separate = classify(`p${cyrillicA}ypal test`, config, resolved(config));
-  assert.deepEqual(rules(separate), ['cyrillic-a-as-latin']);
-  const cyrWord = classify('мир paypal', config, resolved(config));
-  assert.deepEqual(rules(cyrWord), []);
-});
-
-test('A25: out-of-profile symbol warns with codepoint', () => {
-  const config = loadDefault();
-  const emoji = String.fromCodePoint(0x1f600);
-  const findings = classify(`a${emoji}b`, config, resolved(config));
-  assert.equal(findings.length, 1);
-  const finding = findings[0] as Finding;
-  assert.equal(finding.rule, 'out-of-profile');
-  assert.equal(finding.set, 'out-of-profile');
-  assert.equal(finding.severity, 'warning');
-  assert.equal(finding.start, 1);
-  assert.equal(finding.end, 3);
-  assert.equal(formatCodepoint(finding.codepoint ?? 0), 'U+1F600');
-});
-
-test('settings: enabled/disabled and enabled:false', () => {
-  const raw = {
-    schemaVersion: 1,
-    defaultProfile: 'p',
-    sets: {
-      correctPrintable: {},
-      incorrect: {
-        off: { label: 'off', codepoints: [66], replaceWith: 'x', enabled: false },
-        on: { label: 'on', codepoints: [67], replaceWith: 'y' },
-      },
-      nonPrintable: {},
-    },
-    profiles: { p: { label: 'P', correctPrintable: [], incorrect: ['off', 'on'], nonPrintable: [], allowedNonPrintable: [] } },
-  };
-  const parsed = parseConfig(raw);
-  assert.equal(parsed.ok, true);
-  if (!parsed.ok) return;
-  const config = parsed.config;
-
-  const plain = resolveState(config, {}).state;
-  assert.deepEqual(plain.activeIncorrect.map((r) => r.id), ['on']);
-
-  const enabled = resolveState(config, { recordsEnabled: ['off'] }).state;
-  assert.deepEqual(enabled.activeIncorrect.map((r) => r.id), ['off', 'on']);
-
-  const disabled = resolveState(config, { recordsEnabled: ['off'], recordsDisabled: ['off'] }).state;
-  assert.deepEqual(disabled.activeIncorrect.map((r) => r.id), ['on']);
-
-  const unknown = resolveState(config, { recordsDisabled: ['nope'] });
-  assert.ok(unknown.errors.some((e) => e.code === 'unknownRecord' && e.value === 'nope'));
-
-  const badProfile = resolveState(config, { profile: 'missing' });
-  assert.ok(badProfile.errors.some((e) => e.code === 'unknownProfile'));
-  assert.equal(badProfile.state.profileId, 'p');
-});
-
-test('severity priority: settings overrides profile overrides record', () => {
-  const raw = {
-    schemaVersion: 1,
-    defaultProfile: 'p',
-    sets: {
-      correctPrintable: {},
-      incorrect: { a: { label: 'a', codepoints: [66], replaceWith: 'x', severity: 'error' }, b: { label: 'b', codepoints: [67], replaceWith: 'y', severity: 'info' } },
-      nonPrintable: {},
-    },
-    profiles: { p: { label: 'P', correctPrintable: [], incorrect: ['a', 'b'], nonPrintable: [], allowedNonPrintable: [], severityOverrides: { a: 'warning' } } },
-  };
-  const parsed = parseConfig(raw);
-  assert.equal(parsed.ok, true);
-  if (!parsed.ok) return;
-  const config = parsed.config;
-  const state = resolveState(config, { severityOverrides: { a: 'info' } }).state;
-  const findings = classify('BC', config, state);
-  assert.equal(findings[0]?.severity, 'info');
-  assert.equal(findings[1]?.severity, 'info');
-});
-
-test('file-level disabled removes a record for the file only', () => {
-  const raw = {
-    schemaVersion: 1,
-    defaultProfile: 'p',
-    sets: {
-      correctPrintable: { ascii: { label: 'ascii', ranges: [[32, 126]] } },
-      incorrect: { marker: { label: 'marker', codepoints: [8594], replaceWith: 'A' } },
-      nonPrintable: {},
-    },
-    profiles: { p: { label: 'P', correctPrintable: ['ascii'], incorrect: ['marker'], nonPrintable: [], allowedNonPrintable: [] } },
-  };
-  const parsed = parseConfig(raw);
-  assert.equal(parsed.ok, true);
-  if (!parsed.ok) return;
-  const config = parsed.config;
-  const active = resolveState(config, {}).state;
-  assert.deepEqual(rules(classify('→', config, active)), ['marker']);
-  const disabled = resolveState(config, {}, ['marker']).state;
-  assert.deepEqual(rules(classify('→', config, disabled)), ['out-of-profile']);
-  const plan = computeReplacePlan('→', config, disabled, 0, 1);
+test('allowed list overrides replace rule and file-level allowed merges', () => {
+  const defaults = loadDefaults();
+  const withArrowAllowed = buildConfig(
+    ['0009,000A,000D', '0020-007E', '2190-2193'],
+    [
+      { label: 'Стрелка вправо', codepoints: ['U+2192'], replaceWith: '->' },
+      { label: 'Длинное тире', codepoints: ['U+2014'], replaceWith: '--' },
+    ],
+  );
+  assert.equal(withArrowAllowed.errors.length, 0);
+  const compiled = compileConfig(withArrowAllowed.config);
+  assert.deepEqual(classify(cp(8594), compiled), []);
+  const plan = computeReplacePlan(cp(8594), compiled, 0, 1);
   assert.equal(plan.total, 0);
-});
 
-test('A5/A6: replacement scope and replaceWith', () => {
-  const config = loadDefault();
-  const content = split('a→b → c');
-  const strict = resolveState(config, { profile: 'strict' }).state;
-  const first = computeReplacePlan(content, config, strict, 0, 4);
-  assert.equal(first.before, 'a→b ');
-  assert.equal(first.after, 'a->b ');
-  assert.equal(first.fullAfter, 'a->b → c');
-  assert.equal(first.total, 1);
-  assert.equal(first.counts.find((c) => c.id === 'arrow-right')?.count, 1);
-  assert.equal(first.counts.find((c) => c.id === 'arrow-left')?.count, 0);
-
-  const quoteText = split('«a»');
-  const plan = computeReplacePlan(quoteText, config, strict, 0, quoteText.length);
-  assert.equal(plan.total, 2);
-  assert.equal(plan.after, '"a"');
-});
-
-function split(value: string): string {
-  return value;
-}
-
-test('A7: one pass without cascade', () => {
-  const raw = {
-    schemaVersion: 1,
-    defaultProfile: 'p',
-    sets: {
-      correctPrintable: { ascii: { label: 'ascii', ranges: [[32, 126]] } },
-      incorrect: {
-        first: { label: 'first', codepoints: [88], replaceWith: 'Y' },
-        second: { label: 'second', codepoints: [89], replaceWith: 'Z' },
-      },
-      nonPrintable: {},
-    },
-    profiles: { p: { label: 'P', correctPrintable: ['ascii'], incorrect: ['first', 'second'], nonPrintable: [], allowedNonPrintable: [] } },
+  const extra = parseAllowed(['200B']);
+  const fileConfig = {
+    allowed: [...defaults.allowed, ...extra.ranges],
+    replace: defaults.replace,
   };
-  const parsed = parseConfig(raw);
-  assert.equal(parsed.ok, true);
-  if (!parsed.ok) return;
-  const config = parsed.config;
-  const state = resolveState(config, {}).state;
-  const plan = computeReplacePlan('X', config, state, 0, 1);
-  assert.equal(plan.after, 'Y');
+  const fileCompiled = compileConfig(fileConfig);
+  assert.deepEqual(classify(`a${cp(8203)}b`, fileCompiled), []);
+});
+
+test('invisible detection and hex token formatting', () => {
+  assert.equal(isInvisibleCodepoint(0x200b), true);
+  assert.equal(isInvisibleCodepoint(0xfeff), true);
+  assert.equal(isInvisibleCodepoint(0x20), false);
+  assert.equal(isInvisibleCodepoint(0x41), false);
+  assert.equal(formatAllowedToken(0x200b), '200B');
+});
+
+test('BOM is not allowed by default and is marked invisible', () => {
+  const compiled = compileConfig(loadDefaults());
+  const findings = classify(`a${cp(65279)}b`, compiled);
+  assert.equal(findings.length, 1);
+  assert.equal((findings[0] as Finding).kind, 'not-allowed');
+  assert.equal((findings[0] as Finding).invisible, true);
+});
+
+test('replacement in selection changes only selection', () => {
+  const compiled = compileConfig(loadDefaults());
+  const text = 'a→b → c';
+  const plan = computeReplacePlan(text, compiled, 0, 4);
+  assert.equal(plan.before, 'a→b ');
+  assert.equal(plan.after, 'a->b ');
+  assert.equal(plan.fullAfter, 'a->b → c');
   assert.equal(plan.total, 1);
-  const second = computeReplacePlan(plan.after, config, state, 0, 1);
+  assert.equal(plan.counts.find((item) => item.label === 'Стрелка вправо')?.count, 1);
+  assert.equal(plan.counts.find((item) => item.label === 'Стрелка влево')?.count, 0);
+});
+
+test('en dash from default rule is replaced with ASCII hyphen', () => {
+  const compiled = compileConfig(loadDefaults());
+  const findings = classify(cp(8211), compiled);
+  assert.equal(findings.length, 1);
+  assert.equal((findings[0] as Finding).kind, 'replace');
+  assert.equal((findings[0] as Finding).label, 'Короткое тире');
+  const plan = computeReplacePlan(cp(8211), compiled, 0, 1);
+  assert.equal(plan.after, '-');
+  assert.equal(plan.total, 1);
+});
+
+test('quotes, ellipsis and nbsp are replaced by default rules', () => {
+  const compiled = compileConfig(loadDefaults());
+  const text = `${cp(171)}a${cp(187)} ${cp(8230)}${cp(160)}`;
+  const plan = computeReplacePlan(text, compiled, 0, text.length);
+  assert.equal(plan.after, '"a" ... ');
+  assert.equal(plan.total, 4);
+});
+
+test('one pass without cascade', () => {
+  const config = custom([], [
+    { label: 'first', codepoints: [88], replaceWith: 'Y' },
+    { label: 'second', codepoints: [89], replaceWith: 'Z' },
+  ]);
+  const compiled = compileConfig(config);
+  const first = computeReplacePlan('X', compiled, 0, 1);
+  assert.equal(first.after, 'Y');
+  assert.equal(first.total, 1);
+  const second = computeReplacePlan(first.after, compiled, 0, 1);
   assert.equal(second.after, 'Z');
 });
 
-test('A8: untouched suspicious symbol remains and is listed', () => {
-  const config = loadDefault();
-  const zwsp = String.fromCodePoint(8203);
-  const text = `a${String.fromCodePoint(8212)}${zwsp}b`;
-  const strict = resolveState(config, { profile: 'strict' }).state;
-  const plan = computeReplacePlan(text, config, strict, 0, text.length);
-  assert.equal(plan.after, `a--${zwsp}b`);
+test('untouched suspicious symbols remain and are reported with positions', () => {
+  const compiled = compileConfig(loadDefaults());
+  const text = `a${cp(8212)}${cp(8203)}b`;
+  const plan = computeReplacePlan(text, compiled, 0, text.length);
+  assert.equal(plan.after, `a--${cp(8203)}b`);
   assert.equal(plan.total, 1);
   assert.equal(plan.untouched.length, 1);
-  assert.equal(plan.untouched[0]?.rule, 'zero-width-space');
-  const pos = offsetToPosition(plan.fullAfter, plan.untouched[0]?.start ?? 0);
+  const finding = plan.untouched[0] as Finding;
+  assert.equal(finding.kind, 'not-allowed');
+  const pos = offsetToPosition(plan.fullAfter, finding.start);
   assert.equal(pos.line, 0);
   assert.equal(pos.character, 3);
 });
 
-test('A12: CRLF is preserved', () => {
-  const config = loadDefault();
+test('CRLF is preserved', () => {
+  const compiled = compileConfig(loadDefaults());
   const text = 'one\r\ntwo→\r\nthree';
-  const state = resolveState(config, {}).state;
-  const plan = computeReplacePlan(text, config, state, 0, text.length);
+  const plan = computeReplacePlan(text, compiled, 0, text.length);
   assert.equal(plan.after, 'one\r\ntwo->\r\nthree');
-  assert.equal(plan.after.includes('\r\n'), true);
   assert.equal(plan.after.replace(/\r\n/g, '').includes('\n'), false);
 });
 
-test('A14: surrogate pair next to replacement stays intact', () => {
-  const config = loadDefault();
-  const emoji = String.fromCodePoint(0x1f600);
+test('surrogate pairs next to replacement stay intact', () => {
+  const compiled = compileConfig(loadDefaults());
+  const emoji = cp(0x1f600);
   const text = `${emoji}→${emoji}`;
-  const state = resolveState(config, {}).state;
-  const plan = computeReplacePlan(text, config, state, 0, text.length);
+  const plan = computeReplacePlan(text, compiled, 0, text.length);
   assert.equal(plan.after, `${emoji}->${emoji}`);
   assert.equal([...plan.after].length, 4);
 });
 
-test('A20: repeated run does not change text when target is not a source', () => {
-  const config = loadDefault();
-  const state = resolveState(config, {}).state;
-  const first = computeReplacePlan('→', config, state, 0, 1);
+test('repeated run does not change text when target is not a source', () => {
+  const compiled = compileConfig(loadDefaults());
+  const first = computeReplacePlan('→', compiled, 0, 1);
   assert.equal(first.after, '->');
-  const second = computeReplacePlan(first.after, config, state, 0, first.after.length);
+  const second = computeReplacePlan(first.after, compiled, 0, first.after.length);
   assert.equal(second.after, first.after);
   assert.equal(second.total, 0);
 });
 
-test('A19: profile without incorrect has no replace candidates', () => {
-  const raw = {
-    schemaVersion: 1,
-    defaultProfile: 'p',
-    sets: {
-      correctPrintable: { ascii: { label: 'ascii', ranges: [[32, 126]] } },
-      incorrect: {},
-      nonPrintable: {},
-    },
-    profiles: { p: { label: 'P', correctPrintable: ['ascii'], incorrect: [], nonPrintable: [], allowedNonPrintable: [] } },
-  };
-  const parsed = parseConfig(raw);
-  assert.equal(parsed.ok, true);
-  if (!parsed.ok) return;
-  const state = resolveState(parsed.config, {}).state;
-  assert.equal(state.replaceCandidates.length, 0);
+test('empty replace rules: no replacements and no errors on classify', () => {
+  const compiled = compileConfig({ allowed: [{ from: 32, to: 126 }], replace: [] });
+  assert.equal(classify('abc', compiled).length, 0);
+  const plan = computeReplacePlan('abc', compiled, 0, 3);
+  assert.equal(plan.total, 0);
+  assert.equal(plan.counts.length, 0);
 });
 
-test('A24: sequence record replaces whole sequence and diagnostics cover it', () => {
-  const raw = {
-    schemaVersion: 1,
-    defaultProfile: 'p',
-    sets: {
-      correctPrintable: { ascii: { label: 'ascii', ranges: [[32, 126]] } },
-      incorrect: {
-        seq: { label: 'seq', sequence: [46, 46], replaceWith: '.' },
-        longest: { label: 'longest', sequence: [46, 46, 46], replaceWith: '...' },
-      },
-      nonPrintable: {},
-    },
-    profiles: { p: { label: 'P', correctPrintable: ['ascii'], incorrect: ['seq', 'longest'], nonPrintable: [], allowedNonPrintable: [] } },
-  };
-  const parsed = parseConfig(raw);
-  assert.equal(parsed.ok, true);
-  if (!parsed.ok) return;
-  const config = parsed.config;
-  const state = resolveState(config, {}).state;
-  const findings = classify('a...b', config, state);
-  assert.equal(findings.length, 1);
-  assert.equal(findings[0]?.rule, 'longest');
-  assert.equal(findings[0]?.start, 1);
-  assert.equal(findings[0]?.end, 4);
-  const plan = computeReplacePlan('a...b', config, state, 1, 4);
-  assert.equal(plan.after, '...');
-  assert.equal(plan.fullAfter, 'a...b');
-  const plan2 = computeReplacePlan('a..b', config, state, 1, 3);
-  assert.equal(plan2.after, '.');
-  assert.equal(plan2.fullAfter, 'a.b');
-});
-
-test('equal-length overlap uses profile order', () => {
-  const raw = {
-    schemaVersion: 1,
-    defaultProfile: 'p',
-    sets: {
-      correctPrintable: {},
-      incorrect: {
-        first: { label: 'first', codepoints: [88], replaceWith: 'A' },
-        second: { label: 'second', codepoints: [88], replaceWith: 'B' },
-      },
-      nonPrintable: {},
-    },
-    profiles: { p: { label: 'P', correctPrintable: [], incorrect: ['first', 'second'], nonPrintable: [], allowedNonPrintable: [] } },
-  };
-  const parsed = parseConfig(raw);
-  assert.equal(parsed.ok, true);
-  if (!parsed.ok) return;
-  const state = resolveState(parsed.config, {}).state;
-  const plan = computeReplacePlan('X', parsed.config, state, 0, 1);
-  assert.equal(plan.after, 'A');
-  assert.equal(plan.counts.find((c) => c.id === 'second')?.count, 0);
-});
-
-test('glob matching for files.exclude', () => {
+test('glob matching for internal exclusions', () => {
   assert.equal(matchesAnyGlob('a.min.js', ['**/*.min.js']), true);
   assert.equal(matchesAnyGlob('src/a.min.js', ['**/*.min.js']), true);
   assert.equal(matchesAnyGlob('package-lock.json', ['**/package-lock.json']), true);
