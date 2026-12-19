@@ -8,9 +8,6 @@ dist/**/*.map
 .git/**
 **/*.ts
 **/*.svg
-images/adaptive/**
-images/legacy/**
-docs/logo/**
 docs/roadmap.md
 docs/testing.md
 contribution.md

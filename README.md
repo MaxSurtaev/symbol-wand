@@ -101,16 +101,14 @@ code --install-extension symbol-wand-0.1.0.vsix
 
 ## Иконки
 
-Иконки лежат в `images/` и не дублируются в других местах. Основная иконка приложения -- `symbol-wand-icon.svg` и её растровая версия 512 px. Упрощённая марка `symbol-wand-mark.svg` используется для мелких размеров и мест без фона. Наборы `adaptive/` и `legacy/` предназначены для упаковки приложения под разные плотности экрана.
+Иконки лежат в `images/` и не дублируются в других местах. Исходник иконки приложения — `symbol-wand-icon.svg`; в пакет входят PNG-файлы `symbol-wand-icon-128.png`, `symbol-wand-icon-512.png`, `symbol-wand-mark-432.png` и `symbol-wand-sizes.png`.
 
 | Назначение | Файлы | Размеры |
 | --- | --- | --- |
-| Основная иконка приложения | `images/symbol-wand-icon.svg`, `images/symbol-wand-icon-512.png` | SVG; 512x512 |
-| Иконка для устаревших оболочек | `images/symbol-wand-icon-legacy.svg` | SVG |
-| Марка без фона | `images/symbol-wand-mark.svg`, `images/symbol-wand-mark-432.png` | SVG; 432x432 |
-| Adaptive launcher | `images/adaptive/<density>/ic_launcher.png` | 108, 162, 216, 324, 432 |
-| Legacy launcher | `images/legacy/<density>/ic_launcher.png` | 48, 72, 96, 144, 192 |
-| Сводка размеров | `images/symbol-wand-sizes.png` | 1872x588 |
+| Исходник иконки приложения | `images/symbol-wand-icon.svg` | SVG |
+| Иконка приложения | `images/symbol-wand-icon-128.png`, `images/symbol-wand-icon-512.png` | 128×128; 512×512 |
+| Марка без фона | `images/symbol-wand-mark-432.png` | 432×432 |
+| Сводка размеров | `images/symbol-wand-sizes.png` | 1872×588 |
 
 <p align="center">
   <img src="images/symbol-wand-icon-512.png" width="128" alt="Основная иконка Symbol Wand, 512 px">
@@ -161,13 +159,10 @@ code --install-extension symbol-wand-0.1.0.vsix
 ├── dist/                          -- собранный бандл (не коммитится)
 ├── images/
 │   ├── symbol-wand-icon.svg
-│   ├── symbol-wand-icon-legacy.svg
-│   ├── symbol-wand-mark.svg
+│   ├── symbol-wand-icon-128.png
 │   ├── symbol-wand-icon-512.png
 │   ├── symbol-wand-mark-432.png
-│   ├── symbol-wand-sizes.png
-│   ├── adaptive/...                 -- launcher по плотностям
-│   └── legacy/...                   -- launcher для старых оболочек
+│   └── symbol-wand-sizes.png
 └── docs/
     ├── README.md
     ├── design.md
